@@ -713,6 +713,7 @@ public partial class MainWindow : Window
             catch (Exception ex)
             {
                 Debug.Log($"APPLY ERROR: [{ex.GetType().Name}] {ex.Message} {ex.StackTrace}");
+                if (MemoryGuard.IsOom(ex)) Dispatcher.BeginInvoke(ReleaseMemory);
             }
             finally
             {
@@ -1153,10 +1154,31 @@ public partial class MainWindow : Window
     private bool IsStaleRender(CancellationToken ct, string shape) =>
         ct.IsCancellationRequested || (_renderDirty && !string.Equals(shape, PluginShapeKey(), StringComparison.Ordinal));
 
+    /// <summary>
+    /// Out of memory: drops every cache the renders can rebuild (stage, denoise, mask and GPU buffers) and runs a full
+    /// compacting collection; the photo and what is on screen stay.
+    /// </summary>
+    internal void ReleaseMemory()
+    {
+        Debug.Log($"MEMORY: releasing caches (managed heap {GC.GetTotalMemory(false) / (1024 * 1024)} MB)");
+        _stageCache.Clear();
+        AdjustmentsProcessor.ClearDenoiseCache();
+        Adjust16.ClearStageCaches();
+        AdjustMask.ClearMaskCache();
+        _ = Task.Run(() =>
+        {
+            try { Adjust16.ReleaseDisplayBuffers(); }
+            catch (Exception ex) { Debug.Log("MEMORY: GPU release failed: " + ex.Message); }
+            MemoryGuard.CollectNow();
+            Debug.Log($"MEMORY: released (managed heap {GC.GetTotalMemory(false) / (1024 * 1024)} MB)");
+        });
+    }
+
     private void OnRenderFinished(int seq)
     {
         if (seq != _renderSeq) return;
         _renderBusy = false;
+        MemoryGuard.CollectIfChurned(); // let the dead pixel buffers of the last renders go (background GC, every ~1 GB)
         if (!_renderDirty) return;
         _renderDirty = false;
         if (IsGeoInteracting) return;

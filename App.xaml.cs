@@ -11,6 +11,22 @@ public partial class App : Application
         DispatcherUnhandledException += (_, ex) =>
         {
             Debug.Log("UIEX: " + ex.Exception);
+            // Out of memory (most often a WPF bitmap or the render channel while the system's commit limit is exhausted):
+            // free the caches and keep going instead of ending the app; a state that keeps failing still ends.
+            if (MemoryGuard.IsOom(ex.Exception) && MemoryGuard.MaySurviveOom())
+            {
+                try
+                {
+                    if (MainWindow is ImgViewer.MainWindow w) w.ReleaseMemory();
+                    else MemoryGuard.CollectNow();
+                    ex.Handled = true;
+                    return;
+                }
+                catch (Exception e2)
+                {
+                    Debug.Log("UIEX: memory release failed: " + e2.Message);
+                }
+            }
             ex.Handled = false;
         };
         AppDomain.CurrentDomain.UnhandledException += (_, ex) => Debug.Log("DOMEX: " + ex.ExceptionObject);

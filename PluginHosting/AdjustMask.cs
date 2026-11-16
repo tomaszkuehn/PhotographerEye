@@ -147,6 +147,12 @@ public static class AdjustMask
     private const int MaskCacheMaxPixels = 9_000_000;
     private const long MaskCacheBudget = 16_000_000; // pixels of all kept masks together (4 bytes each)
 
+    /// <summary>Drops the kept geometric masks (low memory).</summary>
+    public static void ClearMaskCache()
+    {
+        lock (MaskCacheLock) MaskCache.Clear();
+    }
+
     /// <summary>Diagnostics for tests: geometric masks reused instead of rendered again.</summary>
     public static int MaskCacheHits { get; private set; }
 

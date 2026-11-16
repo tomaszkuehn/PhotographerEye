@@ -138,8 +138,8 @@ public sealed class Raw16Image
     {
         int stride = W * 4;
         int len = checked(stride * H);
-        // Pooled scratch: BitmapSource.Create copies the pixels, so the buffer goes back right after.
-        var bgra = ArrayPool<byte>.Shared.Rent(len);
+        // Pooled scratch (not ArrayPool.Shared, see MemoryGuard): BitmapSource.Create copies the pixels, so the buffer goes back right after.
+        var bgra = ImgViewer.Services.MemoryGuard.Bytes.Rent(len);
         try
         {
             int w = W;
@@ -168,7 +168,7 @@ public sealed class Raw16Image
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(bgra);
+            ImgViewer.Services.MemoryGuard.Bytes.Return(bgra);
         }
     }
 

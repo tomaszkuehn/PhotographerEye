@@ -119,7 +119,7 @@ public static partial class Adjust16
         _histBuf.CopyTo(hist);
         histogram = new HistogramData(hist[..256], hist[256..512], hist[512..768], hist[768..]);
 
-        int[] px = ArrayPool<int>.Shared.Rent(n);
+        int[] px = ImgViewer.Services.MemoryGuard.Ints.Rent(n);
         try
         {
             _outBuf.CopyTo(px.AsSpan(0, n));
@@ -129,7 +129,7 @@ public static partial class Adjust16
         }
         finally
         {
-            ArrayPool<int>.Shared.Return(px);
+            ImgViewer.Services.MemoryGuard.Ints.Return(px);
         }
     }
 

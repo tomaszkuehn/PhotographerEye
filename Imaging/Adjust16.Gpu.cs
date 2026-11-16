@@ -604,7 +604,7 @@ public static partial class Adjust16
 
     private static void Upload(ReadWriteBuffer<int> buf, ushort[] src, int n)
     {
-        int[] tmp = ArrayPool<int>.Shared.Rent(n);
+        int[] tmp = ImgViewer.Services.MemoryGuard.Ints.Rent(n);
         try
         {
             // widening 16 -> 32 bits on all cores: this copy, not the GPU, was most of an upload
@@ -616,13 +616,13 @@ public static partial class Adjust16
         }
         finally
         {
-            ArrayPool<int>.Shared.Return(tmp);
+            ImgViewer.Services.MemoryGuard.Ints.Return(tmp);
         }
     }
 
     private static ushort[] Download(ReadWriteBuffer<int> buf, int n)
     {
-        int[] tmp = ArrayPool<int>.Shared.Rent(n);
+        int[] tmp = ImgViewer.Services.MemoryGuard.Ints.Rent(n);
         var dst = new ushort[n];
         try
         {
@@ -638,7 +638,7 @@ public static partial class Adjust16
         }
         finally
         {
-            ArrayPool<int>.Shared.Return(tmp);
+            ImgViewer.Services.MemoryGuard.Ints.Return(tmp);
         }
         return dst;
     }
