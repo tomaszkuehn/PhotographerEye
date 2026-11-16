@@ -70,6 +70,8 @@ public static class RawDecoder
         }
     }
 
+    private static bool IsDng(string path) => Path.GetExtension(path).Equals(".dng", StringComparison.OrdinalIgnoreCase);
+
     private static bool IsSony(string path)
     {
         string ext = Path.GetExtension(path).ToLowerInvariant();
@@ -120,7 +122,7 @@ public static class RawDecoder
             : entry.Full16 is not null && entry.Full is not null;
         if (ready) return entry;
 
-        var (raw16, display, ev, curve) = DecodePair(path, halfSize, !entry.CurveDone && IsSony(path));
+        var (raw16, display, ev, curve) = DecodePair(path, halfSize, !entry.CurveDone && (IsSony(path) || IsDng(path)));
         if (halfSize)
         {
             entry.Half16 = raw16;
@@ -206,7 +208,14 @@ public static class RawDecoder
     {
         using var r = RawContext.OpenFile(path);
         r.Unpack();
-        byte[]? thumb = wantCurve ? ReadThumbJpeg(r, path) : null;
+        // DNG lens corrections (gain maps, vignetting, distortion) are applied here, in camera colour, so LibRaw
+        // leaves the colour conversion to us; the orientation LibRaw applies (DNG Orientation tag) is mirrored here.
+        var dng = DngOpcodes.Read(path);
+        bool dngCurve = wantCurve && dng?.ToneCurve is not null;
+        byte[]? thumb = wantCurve && !dngCurve && IsSony(path) ? ReadThumbJpeg(r, path) : null;
+        int flip = dng is { HasLensOps: true } ? LibRawFlip(ReadExifOrientation(path)) : -1;
+        bool lensOps = flip >= 0;
+        int sensorW = r.Width, sensorH = r.Height;
         r.DcrawProcess(p =>
         {
             p.HalfSize = halfSize;
@@ -216,6 +225,7 @@ public static class RawDecoder
             p.HighlightMode = 2;
             p.NoAutoBright = true;
             p.Gamma = new double[] { 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+            if (lensOps) p.OutputColor = (LibRawColorSpace)0; // raw camera colour
         });
         using var img = r.MakeDcrawMemoryImage();
 
@@ -225,15 +235,103 @@ public static class RawDecoder
         int w = img.Width;
         int h = img.Height;
         var raw16 = Raw16Image.FromInterleaved(img.AsSpan<ushort>().ToArray(), w, h);
+        if (lensOps)
+        {
+            var m = new float[3, 3];
+            for (int i = 0; i < 3; i++)
+                for (int j = 0; j < 3; j++)
+                    m[i, j] = r.RgbCamera[i, j];
+            bool swapped = flip is 5 or 6;
+            bool geometryOk = ((w >= h) == (sensorW >= sensorH)) != swapped || sensorW == sensorH;
+            if (!geometryOk)
+                Debug.Log($"DNG OPCODES: orientation mismatch (flip {flip}, out {w}x{h}, sensor {sensorW}x{sensorH}); colour only");
+            var t0 = System.Diagnostics.Stopwatch.StartNew();
+            raw16 = dng!.Apply(raw16, m, flip, geometryOk);
+            Debug.Log($"DNG OPCODES: {Path.GetFileName(path)} {dng.Describe()} flip={flip} {t0.ElapsedMilliseconds} ms");
+        }
         double ev = ComputeBaseEv(raw16);
-        CameraToneCurve? curve = wantCurve && thumb is not null
-            ? CameraToneFit.FitFromThumb(raw16, thumb, ev, Path.GetFileName(path))
-            : null;
+        CameraToneCurve? curve = null;
+        if (dngCurve)
+        {
+            // LibRaw's highlight mode scales by the largest white-balance multiplier: undo that so 1.0 is the DNG's white
+            var mul = r.CameraMultipler;
+            float mx = Math.Max(mul[0], Math.Max(mul[1], mul[2])), mn = Math.Min(mul[0], Math.Min(mul[1], mul[2]));
+            double gain = mn > 0 ? mx / mn : 1.0;
+            curve = DngToneCurve(dng!.ToneCurve!, gain * Math.Pow(2.0, dng.BaselineExposure), path);
+        }
+        else if (wantCurve && thumb is not null)
+            curve = CameraToneFit.FitFromThumb(raw16, thumb, ev, Path.GetFileName(path));
         var neutralSrc = curve is null ? LinearRender.ApplyGain(raw16, ev, 0.0) : raw16;
         var display = Adjust16.RenderNeutral(neutralSrc, curve).ToDisplay(dither: true);
         Debug.Log($"RAW DECODE16: {Path.GetFileName(path)} half={halfSize} {w}x{h} 16bpp linear hl=2 baseEv={ev:0.00} curve={(curve is null ? "no" : "yes")}");
         return (raw16, display, ev, curve);
     }
+
+    /// <summary>
+    /// The DNG profile tone curve (linear in and out, spline through the points) as the base curve: input is LibRaw's
+    /// linear value times <paramref name="gain"/> (to the DNG's scale and baseline exposure), output linear (as the fitted camera curves).
+    /// Null for a curve that is (nearly) the identity or malformed.
+    /// </summary>
+    private static CameraToneCurve? DngToneCurve(double[] pts, double gain, string path)
+    {
+        int n = pts.Length / 2;
+        if (n < 2) return null;
+        var xs = new double[n];
+        var ys = new double[n];
+        double dev = 0;
+        for (int i = 0; i < n; i++)
+        {
+            xs[i] = pts[2 * i];
+            ys[i] = pts[2 * i + 1];
+            dev = Math.Max(dev, Math.Abs(ys[i] - xs[i]));
+            if (i > 0 && xs[i] <= xs[i - 1]) return null;
+        }
+        if (dev < 0.03 || xs[0] > 0.001 || xs[n - 1] < 0.999) return null;
+        // monotone cubic (Fritsch-Carlson) through the points
+        var d = new double[n];
+        var sl = new double[n - 1];
+        for (int i = 0; i < n - 1; i++) sl[i] = (ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]);
+        d[0] = sl[0];
+        d[n - 1] = sl[n - 2];
+        for (int i = 1; i < n - 1; i++)
+            d[i] = sl[i - 1] * sl[i] <= 0 ? 0 : 3 * (sl[i - 1] + sl[i]) / ((2 * sl[i] + sl[i - 1]) / sl[i] + (sl[i] + 2 * sl[i - 1]) / sl[i - 1]);
+        const int K = 160;
+        var kx = new List<double>(K);
+        var ky = new List<double>(K);
+        int seg = 0;
+        for (int k = 1; k <= K; k++)
+        {
+            // denser near black, where the display encoding is steep
+            double x = Math.Pow(k / (double)K, 2.2);
+            while (seg < n - 2 && x > xs[seg + 1]) seg++;
+            double h = xs[seg + 1] - xs[seg], t = (x - xs[seg]) / h;
+            double t2 = t * t, t3 = t2 * t;
+            double y = (2 * t3 - 3 * t2 + 1) * ys[seg] + (t3 - 2 * t2 + t) * h * d[seg] + (-2 * t3 + 3 * t2) * ys[seg + 1] + (t3 - t2) * h * d[seg + 1];
+            y = Math.Clamp(y, 0.0, 1.0);
+            kx.Add(x / gain);
+            ky.Add(y);
+        }
+        try
+        {
+            var c = new CameraToneCurve(kx.ToArray(), ky.ToArray());
+            Debug.Log($"RAW DNGCURVE: {Path.GetFileName(path)} {n} points, gain {gain:0.000} ({Math.Log2(gain):0.00} EV)");
+            return c;
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>EXIF orientation to LibRaw's flip; -1 for the mirrored ones (lens corrections are then skipped).</summary>
+    private static int LibRawFlip(int orient) => orient switch
+    {
+        0 or 1 => 0,
+        3 => 3,
+        6 => 6,
+        8 => 5,
+        _ => -1,
+    };
 
     private static byte[]? ReadThumbJpeg(RawContext r, string path)
     {

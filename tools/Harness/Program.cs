@@ -213,6 +213,11 @@ internal static partial class Program
             SdcbCorr(args[1]);
             return;
         }
+        if (args.Length > 2 && args[0] == "--dngprobe")
+        {
+            DngProbe.Run(args[1], args[2]);
+            return;
+        }
         if (args.Length > 0 && args[0] == "--probe")
         {
             ProbeDecode(args[1]);
