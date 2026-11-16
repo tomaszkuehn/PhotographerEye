@@ -68,6 +68,27 @@ public sealed class Raw16Image
         return dst;
     }
 
+    /// <summary>Copy of the rectangle (<paramref name="x"/>, <paramref name="y"/>, <paramref name="w"/>, <paramref name="h"/>), clamped to the image.</summary>
+    public Raw16Image Crop(int x, int y, int w, int h)
+    {
+        x = Math.Clamp(x, 0, Math.Max(0, W - 1));
+        y = Math.Clamp(y, 0, Math.Max(0, H - 1));
+        w = Math.Clamp(w, 1, W - x);
+        h = Math.Clamp(h, 1, H - y);
+        var dst = new Raw16Image(w, h);
+        for (int yy = 0; yy < h; yy++)
+        {
+            int so = (y + yy) * W + x, o = yy * w;
+            Array.Copy(R, so, dst.R, o, w);
+            Array.Copy(G, so, dst.G, o, w);
+            Array.Copy(B, so, dst.B, o, w);
+        }
+        return dst;
+    }
+
+    /// <summary>Independent copy of the three planes.</summary>
+    public Raw16Image Copy() => new((ushort[])R.Clone(), (ushort[])G.Clone(), (ushort[])B.Clone(), W, H);
+
     /// <summary>
     /// Area-averaged copy whose longer side is <paramref name="targetLong"/> (the image itself when that is not smaller).
     /// Used for the live preview, which only needs as many pixels as the screen shows.

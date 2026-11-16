@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Buffers;
 using System.Threading;
 using ComputeSharp;
@@ -8,6 +9,17 @@ namespace ImgViewer.Imaging;
 public static partial class Adjust16
 {
     private const int GpuMinPixels = 4_000_000;
+    /// <summary>
+    /// Smaller limit when a blur-based step runs (shadows / highlights, clarity, sharpen, noise reduction): those cost
+    /// several times more on the CPU, so the GPU pays off already at the size of a live preview copy.
+    /// </summary>
+    private const int GpuMinPixelsHeavy = 500_000;
+
+    /// <summary>A step that blurs (neighbourhood work) is active, see <see cref="GpuMinPixelsHeavy"/>.</summary>
+    public static bool HeavySteps(double shadowLift, PhotoAdjustments? extra) =>
+        Math.Abs(shadowLift) > 0.0001 ||
+        (extra is not null && !extra.IsDefault && (Math.Abs(extra.Highlights) > 0.0005 || Math.Abs(extra.Clarity) > 0.0005
+                                                    || extra.Sharpen > 0.0005 || NoiseReduction.Active(extra.Denoise, extra.ColorNoise)));
 
     public static bool GpuEnabled { get; set; } =
         !string.Equals(Environment.GetEnvironmentVariable("PHOTOGRAPHEREYE_GPU"), "0", StringComparison.Ordinal);
@@ -19,8 +31,119 @@ public static partial class Adjust16
     private static ReadOnlyBuffer<int>? _bMonoDoc;
     private static ReadOnlyBuffer<int>? _bMonoTriX;
     private static ReadOnlyBuffer<int>? _bEncodeSrgb;
-    private static int _bufN;
     private static GpuBufs? _bufs;
+    private static int _bufN;
+    private static List<(int N, GpuBufs B)> _bufSets = new();
+    private static GpuSmallBuffers? _small;
+
+    /// <summary>
+    /// Small short-lived GPU buffers, keyed by their content (LUTs) or their length (work planes): a slider drag
+    /// re-renders up to 50 times per second and used to create and release a handful of buffers each time, which
+    /// drowned the driver in resource churn and crashed it (AccessViolation inside buffer creation). All access is
+    /// under <see cref="GpuLock"/>.
+    /// </summary>
+    private static GpuSmallBuffers Small
+    {
+        get { _small ??= new GpuSmallBuffers(_gpu!); return _small; }
+    }
+
+    private sealed class GpuSmallBuffers : IDisposable
+    {
+        private const int MaxLutEntries = 24;
+        private const int MaxRwGroups = 8;
+        private readonly GraphicsDevice _d;
+        private readonly List<(int Len, long Hash, int[] Content, ReadOnlyBuffer<int> Buf)> _intLuts = new();
+        private readonly List<(int Len, long Hash, float[] Content, ReadOnlyBuffer<float> Buf)> _floatLuts = new();
+        private readonly List<(int Len, int Slot, ReadWriteBuffer<float> Buf)> _rw = new();
+
+        public GpuSmallBuffers(GraphicsDevice d) => _d = d;
+
+        /// <summary>A read-only int buffer with exactly <paramref name="content"/>, reused while it is unchanged.</summary>
+        public ReadOnlyBuffer<int> IntLut(int[] content)
+        {
+            long hash = HashInts(content);
+            var l = _intLuts;
+            for (int i = 0; i < l.Count; i++)
+            {
+                var c = l[i];
+                if (c.Len == content.Length && c.Hash == hash && c.Content.AsSpan().SequenceEqual(content))
+                {
+                    if (i > 0) { l.RemoveAt(i); l.Insert(0, c); }
+                    return c.Buf;
+                }
+            }
+            var buf = _d.AllocateReadOnlyBuffer(content);
+            l.Insert(0, (content.Length, hash, content, buf));
+            if (l.Count > MaxLutEntries) { l[^1].Buf.Dispose(); l.RemoveAt(l.Count - 1); }
+            return buf;
+        }
+
+        /// <summary>A read-only float buffer with exactly <paramref name="content"/>, reused while it is unchanged.</summary>
+        public ReadOnlyBuffer<float> FloatLut(float[] content)
+        {
+            long hash = HashFloats(content);
+            var l = _floatLuts;
+            for (int i = 0; i < l.Count; i++)
+            {
+                var c = l[i];
+                if (c.Len == content.Length && c.Hash == hash && c.Content.AsSpan().SequenceEqual(content))
+                {
+                    if (i > 0) { l.RemoveAt(i); l.Insert(0, c); }
+                    return c.Buf;
+                }
+            }
+            var buf = _d.AllocateReadOnlyBuffer(content);
+            l.Insert(0, (content.Length, hash, content, buf));
+            if (l.Count > MaxLutEntries) { l[^1].Buf.Dispose(); l.RemoveAt(l.Count - 1); }
+            return buf;
+        }
+
+        /// <summary>
+        /// A read-write float plane of <paramref name="len"/> items, kept per (length, <paramref name="slot"/>) and
+        /// refilled from the host before each kernel run, so repeated passes of the same kind share one buffer.
+        /// </summary>
+        public ReadWriteBuffer<float> Rw(int len, int slot)
+        {
+            var l = _rw;
+            for (int i = 0; i < l.Count; i++)
+            {
+                var c = l[i];
+                if (c.Len == len && c.Slot == slot)
+                {
+                    if (i > 0) { l.RemoveAt(i); l.Insert(0, c); }
+                    return c.Buf;
+                }
+            }
+            var buf = _d.AllocateReadWriteBuffer<float>(len);
+            l.Insert(0, (len, slot, buf));
+            if (l.Count > MaxRwGroups) { l[^1].Buf.Dispose(); l.RemoveAt(l.Count - 1); }
+            return buf;
+        }
+
+        private static long HashInts(int[] a)
+        {
+            ulong h = 14695981039346656037;
+            foreach (int x in a) { h ^= (uint)x; h *= 1099511628211; }
+            return (long)h;
+        }
+
+        private static long HashFloats(float[] a)
+        {
+            ulong h = 14695981039346656037;
+            foreach (float x in a) { h ^= (uint)BitConverter.SingleToInt32Bits(x); h *= 1099511628211; }
+            return (long)h;
+        }
+
+        public void Dispose()
+        {
+            foreach (var c in _intLuts) c.Buf.Dispose();
+            foreach (var c in _floatLuts) c.Buf.Dispose();
+            foreach (var c in _rw) c.Buf.Dispose();
+            _intLuts.Clear();
+            _floatLuts.Clear();
+            _rw.Clear();
+        }
+    }
 
     public static bool GpuAvailable
     {
@@ -100,6 +223,53 @@ public static partial class Adjust16
         return dst;
     }
 
+    /// <summary>Consecutive GPU faults (any GPU call failing); the device is rebuilt after two and the GPU turned off after three.</summary>
+    private static int _gpuFails;
+
+    /// <summary>A GPU fault: releases every cached GPU object; after repeated faults the device is rebuilt or the GPU turned off (the CPU paths always remain).</summary>
+    private static void GpuFault(string where, Exception ex)
+    {
+        _gpuFails++;
+        Debug.Log($"GPU fault #{_gpuFails} in {where}: {ex.GetType().Name}: {ex.Message}");
+        try
+        {
+            ReleaseBufSets();
+            ReleaseResidentSets();
+            DisposeNr();
+            _small?.Dispose();
+            _small = null;
+        }
+        catch (Exception ex2)
+        {
+            Debug.Log($"GPU fault cleanup failed: {ex2.GetType().Name} {ex2.Message}");
+        }
+        if (_gpuFails >= 3)
+        {
+            Debug.Log("GPU disabled after repeated faults; the CPU paths take over");
+            GpuEnabled = false;
+            return;
+        }
+        if (_gpuFails == 2)
+        {
+            // A repeated fault means the driver state is gone (device removal): build a fresh device once.
+            Debug.Log("GPU device reset after repeated faults");
+            try
+            {
+                _bMonoDoc?.Dispose();
+                _bMonoTriX?.Dispose();
+                _bEncodeSrgb?.Dispose();
+            }
+            catch (Exception) { }
+            _bMonoDoc = _bMonoTriX = _bEncodeSrgb = null;
+            try { _gpu?.Dispose(); }
+            catch (Exception) { }
+            _gpu = null;
+            _gpuInit = false;
+        }
+    }
+
+    private static void AckGpu() => _gpuFails = 0;
+
     public static Raw16Image? TryApplyGpu(Raw16Image source, double shadowLift, double gamma, ManualStretchMap? manual, out HistogramData? histogram, MonoMode mono = MonoMode.None, int grainSeed = 0, PhotoAdjustments? extra = null, CancellationToken ct = default, CameraToneCurve? cameraTone = null)
     {
         histogram = null;
@@ -113,14 +283,16 @@ public static partial class Adjust16
         int w = source.W;
         int h = source.H;
         long n = (long)w * h;
-        if (n < GpuMinPixels || n > int.MaxValue || w <= 0 || h <= 0) return null;
+        if (n < (HeavySteps(shadowLift, extra) ? GpuMinPixelsHeavy : GpuMinPixels) || n > int.MaxValue || w <= 0 || h <= 0) return null;
         if (!EnsureGpu()) return null;
 
         lock (GpuLock)
         {
             try
             {
-                return RunGpu(source, w, h, (int)n, shadowLift, gamma, manual, out histogram, mono, grainSeed, extra, ct, cameraTone);
+                var img = RunGpu(source, w, h, (int)n, shadowLift, gamma, manual, out histogram, mono, grainSeed, extra, ct, cameraTone);
+                AckGpu();
+                return img;
             }
             catch (OperationCanceledException)
             {
@@ -130,6 +302,7 @@ public static partial class Adjust16
             {
                 Debug.Log($"GPU APPLY failed: {ex.GetType().Name} {ex.Message}; fallback CPU");
                 histogram = null;
+                GpuFault("apply", ex);
                 return null;
             }
         }
@@ -147,9 +320,10 @@ public static partial class Adjust16
         bool denoised = nr && TryReuseDenoise(d, b, w, h, n, source, 1f, 1f, 1f, extra!.Denoise, extra.ColorNoise);
         if (!denoised)
         {
-            Upload(b.R, source.R, n);
-            Upload(b.G, source.G, n);
-            Upload(b.B, source.B, n);
+            // The source stays on the GPU between renders (as in the display path): while it is the same buffer, a
+            // slider move costs a copy on the GPU instead of three uploads. Two sources live side by side (LRU).
+            EnsureResident(d, source, n, -1);
+            d.For(w, h, new Copy3Kernel(_resR!, _resG!, _resB!, b.R, b.G, b.B, w, h));
             ct.ThrowIfCancellationRequested();
             if (nr)
             {
@@ -194,7 +368,7 @@ public static partial class Adjust16
         Tone(d, b, w, h, extra ?? new PhotoAdjustments(), manual, cameraTone, ct);
         if (curveDehaze)
         {
-            using var db = d.AllocateReadOnlyBuffer(ToIntLut(GetChannelLut(1.0, Math.Clamp(extra!.Dehaze, -1.0, 1.0))));
+            var db = Small.IntLut(ToIntLut(GetChannelLut(1.0, Math.Clamp(extra!.Dehaze, -1.0, 1.0))));
             d.For(w, h, new Lut3Kernel(b.R, b.G, b.B, db, w, h));
         }
         Sat(d, b, w, h, extra ?? new PhotoAdjustments(), ct);
@@ -207,9 +381,9 @@ public static partial class Adjust16
         }
         if (extra?.Curves is { HasEffect: true } curves)
         {
-            using var cr = d.AllocateReadOnlyBuffer(curves.IntLut16(HistChannel.R));
-            using var cg = d.AllocateReadOnlyBuffer(curves.IntLut16(HistChannel.G));
-            using var cb = d.AllocateReadOnlyBuffer(curves.IntLut16(HistChannel.B));
+            var cr = Small.IntLut(curves.IntLut16(HistChannel.R));
+            var cg = Small.IntLut(curves.IntLut16(HistChannel.G));
+            var cb = Small.IntLut(curves.IntLut16(HistChannel.B));
             d.For(w, h, new ColorLutKernel(b.R, b.G, b.B, cr, cg, cb, w, h));
         }
         switch (mono)
@@ -237,7 +411,7 @@ public static partial class Adjust16
         d.For(w, h, new AtrousVKernel(b.Lo1, b.P3, w, h, 2));
         int gstep = Math.Max(1, (int)Math.Sqrt((double)w * h / 200_000.0));
         int nx = w / gstep, ny = h / gstep;
-        using var samp = d.AllocateReadWriteBuffer<float>(nx * ny);
+        var samp = Small.Rw(nx * ny, 3);
         var host = new float[nx * ny];
         d.For(nx, ny, new NrSampleKernel(b.P3, b.P3, samp, w, gstep, nx, ny, 0));
         samp.CopyTo(host);
@@ -281,7 +455,7 @@ public static partial class Adjust16
             d.For(grid.Nx, grid.Ny, new NrSampleKernel(cur, next, samp, w, grid.Step, grid.Nx, grid.Ny, 1));
             samp.CopyTo(host);
             prev = NoiseReduction.BandSigma(host, grid, j, prev);
-            using var sigma = d.AllocateReadOnlyBuffer(prev);
+            var sigma = Small.FloatLut(prev);
             d.For(w, h, new NrShrinkKernel(plane, cur, next, b.P3, sigma, ks[j], keep, j == 0 ? 1 : 0, w, h));
             (cur, next) = (next, cur);
         }
@@ -291,9 +465,9 @@ public static partial class Adjust16
     private static void ColorLut(GraphicsDevice d, GpuBufs b, int w, int h, PhotoAdjustments a, CancellationToken ct, bool wbOnly = false)
     {
         var luts = wbOnly ? BuildChannelLuts16(a, 0.0) : BuildChannelLuts16(a);
-        using var br = d.AllocateReadOnlyBuffer(ToIntLut(luts.R));
-        using var bg = d.AllocateReadOnlyBuffer(ToIntLut(luts.G));
-        using var bb = d.AllocateReadOnlyBuffer(ToIntLut(luts.B));
+        var br = Small.IntLut(ToIntLut(luts.R));
+        var bg = Small.IntLut(ToIntLut(luts.G));
+        var bb = Small.IntLut(ToIntLut(luts.B));
         ct.ThrowIfCancellationRequested();
         d.For(w, h, new ColorLutKernel(b.R, b.G, b.B, br, bg, bb, w, h));
     }
@@ -321,7 +495,7 @@ public static partial class Adjust16
             d.For(w, h, new ToneGainKernel(b.R, b.G, b.B, gain, w, h));
         }
         ct.ThrowIfCancellationRequested();
-        using var lb = d.AllocateReadOnlyBuffer(lut);
+        var lb = Small.FloatLut(lut);
         d.For(w, h, new ToneKernel(b.R, b.G, b.B, lb, 1f, w, h));
     }
 
@@ -335,15 +509,15 @@ public static partial class Adjust16
         int lh = (h + s - 1) / s;
         var low = new float[lw * lh];
         ct.ThrowIfCancellationRequested();
-        using (var lb = d.AllocateReadWriteBuffer<float>(low.Length))
-        {
-            d.For(lw, lh, new RegionDownKernel(b.R, b.G, b.B, lb, w, h, s, lw, lh));
-            lb.CopyTo(low);
-        }
+        var lb = Small.Rw(low.Length, 0);
+        d.For(lw, lh, new RegionDownKernel(b.R, b.G, b.B, lb, w, h, s, lw, lh));
+        lb.CopyTo(low);
         var grid = ToneRegions.Solve(low, lw, lh, s, w, h);
         ct.ThrowIfCancellationRequested();
-        using var ga = d.AllocateReadOnlyBuffer(grid.A);
-        using var gb = d.AllocateReadOnlyBuffer(grid.B);
+        var ga = Small.Rw(grid.A.Length, 1);
+        ga.CopyFrom(grid.A);
+        var gb = Small.Rw(grid.B.Length, 2);
+        gb.CopyFrom(grid.B);
         d.For(w, h, new RegionApplyKernel(b.R, b.G, b.B, ga, gb, hl, sh, s, lw, lh, w, h));
     }
 
@@ -396,10 +570,36 @@ public static partial class Adjust16
 
     private static void EnsureBufs(GraphicsDevice d, int n)
     {
+        // Two sets live side by side (LRU): the live preview runs at one size, while a zoomed render or the full image
+        // uses another, and going back and forth must not throw the other set away (that was the VRAM churn storm on
+        // every zoom step). The active set is kept also in _bufs/_bufN for the diagnostics and the fast path below.
         if (_bufs is not null && _bufN == n) return;
-        _bufs?.Dispose();
-        _bufs = new GpuBufs(d, n);
+        for (int i = 0; i < _bufSets.Count; i++)
+        {
+            if (_bufSets[i].N != n) continue;
+            if (i > 0) { var c = _bufSets[i]; _bufSets.RemoveAt(i); _bufSets.Insert(0, c); }
+            _bufs = _bufSets[0].B;
+            _bufN = n;
+            return;
+        }
+        var fresh = new GpuBufs(d, n);
+        _bufSets.Insert(0, (n, fresh));
+        if (_bufSets.Count > 2)
+        {
+            _bufSets[^1].B.Dispose();
+            _bufSets.RemoveAt(_bufSets.Count - 1);
+        }
+        _bufs = fresh;
         _bufN = n;
+    }
+
+    /// <summary>Releases the per-size work buffer sets (photo closed, GPU fault).</summary>
+    private static void ReleaseBufSets()
+    {
+        foreach (var (_, b) in _bufSets) b.Dispose();
+        _bufSets.Clear();
+        _bufs = null;
+        _bufN = 0;
     }
 
     private static void Upload(ReadWriteBuffer<int> buf, ushort[] src, int n)
@@ -407,7 +607,11 @@ public static partial class Adjust16
         int[] tmp = ArrayPool<int>.Shared.Rent(n);
         try
         {
-            for (int i = 0; i < n; i++) tmp[i] = src[i];
+            // widening 16 -> 32 bits on all cores: this copy, not the GPU, was most of an upload
+            PhotoOps.ForPixels(n, (s, e) =>
+            {
+                for (int i = s; i < e; i++) tmp[i] = src[i];
+            });
             buf.CopyFrom(tmp.AsSpan(0, n));
         }
         finally
@@ -423,11 +627,14 @@ public static partial class Adjust16
         try
         {
             buf.CopyTo(tmp.AsSpan(0, n));
-            for (int i = 0; i < n; i++)
+            PhotoOps.ForPixels(n, (s, e) =>
             {
-                int v = tmp[i];
-                dst[i] = (ushort)(v < 0 ? 0 : v > 65535 ? 65535 : v);
-            }
+                for (int i = s; i < e; i++)
+                {
+                    int v = tmp[i];
+                    dst[i] = (ushort)(v < 0 ? 0 : v > 65535 ? 65535 : v);
+                }
+            });
         }
         finally
         {
@@ -436,31 +643,37 @@ public static partial class Adjust16
         return dst;
     }
 
+    /// <summary>
+    /// Work buffers of one image size. R/G/B are always needed; the seven float planes are allocated on first use:
+    /// P0-P3 only by noise reduction, Luma/Lo1/Lo2 by noise reduction, clarity and sharpen. A render with per-pixel
+    /// steps only keeps 12 instead of 40 bytes per pixel on the GPU.
+    /// </summary>
     private sealed class GpuBufs : IDisposable
     {
+        private readonly GraphicsDevice _d;
+        private readonly int _n;
         public readonly ReadWriteBuffer<int> R;
         public readonly ReadWriteBuffer<int> G;
         public readonly ReadWriteBuffer<int> B;
-        public readonly ReadWriteBuffer<float> P0;
-        public readonly ReadWriteBuffer<float> P1;
-        public readonly ReadWriteBuffer<float> P2;
-        public readonly ReadWriteBuffer<float> P3;
-        public readonly ReadWriteBuffer<float> Luma;
-        public readonly ReadWriteBuffer<float> Lo1;
-        public readonly ReadWriteBuffer<float> Lo2;
+        private ReadWriteBuffer<float>? _p0, _p1, _p2, _p3, _luma, _lo1, _lo2;
+        public ReadWriteBuffer<float> P0 => _p0 ??= _d.AllocateReadWriteBuffer<float>(_n);
+        public ReadWriteBuffer<float> P1 => _p1 ??= _d.AllocateReadWriteBuffer<float>(_n);
+        public ReadWriteBuffer<float> P2 => _p2 ??= _d.AllocateReadWriteBuffer<float>(_n);
+        public ReadWriteBuffer<float> P3 => _p3 ??= _d.AllocateReadWriteBuffer<float>(_n);
+        public ReadWriteBuffer<float> Luma => _luma ??= _d.AllocateReadWriteBuffer<float>(_n);
+        public ReadWriteBuffer<float> Lo1 => _lo1 ??= _d.AllocateReadWriteBuffer<float>(_n);
+        public ReadWriteBuffer<float> Lo2 => _lo2 ??= _d.AllocateReadWriteBuffer<float>(_n);
+
+        /// <summary>Float planes allocated so far (diagnostics for tests).</summary>
+        public int FloatPlanes => new[] { _p0, _p1, _p2, _p3, _luma, _lo1, _lo2 }.Count(x => x is not null);
 
         public GpuBufs(GraphicsDevice d, int n)
         {
+            _d = d;
+            _n = n;
             R = d.AllocateReadWriteBuffer<int>(n);
             G = d.AllocateReadWriteBuffer<int>(n);
             B = d.AllocateReadWriteBuffer<int>(n);
-            P0 = d.AllocateReadWriteBuffer<float>(n);
-            P1 = d.AllocateReadWriteBuffer<float>(n);
-            P2 = d.AllocateReadWriteBuffer<float>(n);
-            P3 = d.AllocateReadWriteBuffer<float>(n);
-            Luma = d.AllocateReadWriteBuffer<float>(n);
-            Lo1 = d.AllocateReadWriteBuffer<float>(n);
-            Lo2 = d.AllocateReadWriteBuffer<float>(n);
         }
 
         public void Dispose()
@@ -468,15 +681,24 @@ public static partial class Adjust16
             R.Dispose();
             G.Dispose();
             B.Dispose();
-            P0.Dispose();
-            P1.Dispose();
-            P2.Dispose();
-            P3.Dispose();
-            Luma.Dispose();
-            Lo1.Dispose();
-            Lo2.Dispose();
+            _p0?.Dispose();
+            _p1?.Dispose();
+            _p2?.Dispose();
+            _p3?.Dispose();
+            _luma?.Dispose();
+            _lo1?.Dispose();
+            _lo2?.Dispose();
         }
     }
+
+    /// <summary>Diagnostics for tests: float work planes currently allocated on the GPU (0-14 with two sets kept).</summary>
+    public static int GpuFloatPlanes
+    {
+        get { lock (GpuLock) { int n = 0; foreach (var (_, b) in _bufSets) n += b.FloatPlanes; return n; } }
+    }
+
+    /// <summary>Diagnostics for tests: source uploads of the 16-bit (non-display) GPU path.</summary>
+    public static int GpuApplyUploads { get; private set; }
 }
 
 [ThreadGroupSize(DefaultThreadGroupSizes.XY)]
@@ -726,7 +948,7 @@ public readonly partial struct RegionDownKernel(ReadWriteBuffer<int> pr, ReadWri
 
 [ThreadGroupSize(DefaultThreadGroupSizes.XY)]
 [GeneratedComputeShaderDescriptor]
-public readonly partial struct RegionApplyKernel(ReadWriteBuffer<int> pr, ReadWriteBuffer<int> pg, ReadWriteBuffer<int> pb, ReadOnlyBuffer<float> ga, ReadOnlyBuffer<float> gb, float hl, float sh, int s, int lw, int lh, int w, int h) : IComputeShader
+public readonly partial struct RegionApplyKernel(ReadWriteBuffer<int> pr, ReadWriteBuffer<int> pg, ReadWriteBuffer<int> pb, ReadWriteBuffer<float> ga, ReadWriteBuffer<float> gb, float hl, float sh, int s, int lw, int lh, int w, int h) : IComputeShader
 {
     public void Execute()
     {

@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
+using System.Windows.Media.Imaging;
 using ImgViewer.Imaging;
 
 namespace ImgViewer.Services;
@@ -115,10 +117,86 @@ public sealed class StageCache
         return o ?? src;
     }
 
+    private (BitmapSource Src, object Registry, string Key, double Scale, int FullW, int FullH, BitmapSource? Out)? _linear8;
+
+    public int Linear8Hits { get; private set; }
+
+    /// <summary>
+    /// Base and SceneLinear plugins on an 8-bit source (<see cref="PluginPipeline.ApplyBitmapLinearStages"/>), reused
+    /// while the source and their settings are unchanged; returns <paramref name="src"/> when none is active.
+    /// </summary>
+    public BitmapSource Linear8(BitmapSource src, PluginRenderJob job, int fullW, int fullH)
+    {
+        if (!job.Has(Plugins.FilterStage.Base) && !job.Has(Plugins.FilterStage.SceneLinear)) return src;
+        string key = job.State.StageKey(job.Registry, Plugins.FilterStage.Base) + "\n" + job.State.StageKey(job.Registry, Plugins.FilterStage.SceneLinear);
+        lock (_lock)
+        {
+            if (_linear8 is { } s && ReferenceEquals(s.Src, src) && ReferenceEquals(s.Registry, job.Registry) && s.Key == key
+                && s.Scale == job.Scale && s.FullW == fullW && s.FullH == fullH)
+            {
+                Linear8Hits++;
+                return s.Out ?? src;
+            }
+        }
+        var o = PluginPipeline.ApplyBitmapLinearStages(src, job, fullW, fullH);
+        if (job.Report.Errors.Count == 0 && !job.Cancel.IsCancellationRequested)
+            lock (_lock) _linear8 = (src, job.Registry, key, job.Scale, fullW, fullH, o);
+        return o ?? src;
+    }
+
+    private readonly List<(object In, object? Curve, string Key, object Out, HistogramData? Hist, long Pixels)> _passes = new();
+    private const int PassEntries = 10;
+    private const long PassMaxPixels = 32_000_000; // all kept passes together
+
+    public int PassHits { get; private set; }
+    public int PassMisses { get; private set; }
+
+    /// <summary>
+    /// A finished tone pass (the whole photo or the part of it inside a mask) for <paramref name="input"/> and the
+    /// settings in <paramref name="key"/>. The last few are kept, so a slider that changes one mask's values renders only
+    /// that mask again and the whole-photo pass and the other masks are reused. The results are never written to.
+    /// </summary>
+    public T Pass<T>(object input, object? curve, string key, long pixels, Func<(T Out, HistogramData? Hist)> make, out HistogramData? hist) where T : class
+    {
+        lock (_lock)
+        {
+            for (int i = 0; i < _passes.Count; i++)
+            {
+                var c = _passes[i];
+                if (!ReferenceEquals(c.In, input) || !ReferenceEquals(c.Curve, curve) || c.Key != key || c.Out is not T hit) continue;
+                if (i > 0) { _passes.RemoveAt(i); _passes.Insert(0, c); }
+                PassHits++;
+                hist = c.Hist;
+                return hit;
+            }
+            PassMisses++;
+        }
+        var (o, h) = make();
+        hist = h;
+        if (pixels > PassMaxPixels) return o;
+        lock (_lock)
+        {
+            _passes.Insert(0, (input, curve, key, o, h, pixels));
+            long sum = 0;
+            for (int i = 0; i < _passes.Count; i++)
+            {
+                sum += _passes[i].Pixels;
+                if (i > 0 && (i >= PassEntries || sum > PassMaxPixels))
+                {
+                    _passes.RemoveRange(i, _passes.Count - i);
+                    break;
+                }
+            }
+        }
+        return o;
+    }
+
     public void Clear()
     {
         lock (_lock)
         {
+            _passes.Clear();
+            _linear8 = null;
             _gain = null;
             _scene = null;
             _base = null;

@@ -359,20 +359,32 @@ public static class PhotoOps
         return t * t * (3.0 - 2.0 * t);
     }
 
-    public static unsafe void ApplyColorPoints(byte[] buffer, PhotoAdjustments a)
+    /// <summary>Runs <paramref name="body"/>(first pixel, end pixel) over chunks of pixels on all cores.</summary>
+    public static void ForPixels(int pixels, Action<int, int> body)
+    {
+        const int Chunk = 1 << 15;
+        if (pixels <= Chunk)
+        {
+            if (pixels > 0) body(0, pixels);
+            return;
+        }
+        int parts = (pixels + Chunk - 1) / Chunk;
+        Parallel.For(0, parts, c => body(c * Chunk, Math.Min(pixels, (c + 1) * Chunk)));
+    }
+
+    public static void ApplyColorPoints(byte[] buffer, PhotoAdjustments a)
     {
         var luts = BuildChannelLuts(a);
         byte[] lutR = luts.R, lutG = luts.G, lutB = luts.B;
         float sat = SatFactor(a);
 
-        fixed (byte* p = buffer)
+        ForPixels(buffer.Length / 4, (s0, e0) =>
         {
-            byte* end = p + buffer.Length;
-            for (byte* q = p; q < end; q += 4)
+            for (int q = s0 * 4, end = e0 * 4; q < end; q += 4)
             {
-                float b = lutB[q[0]];
-                float g = lutG[q[1]];
-                float r = lutR[q[2]];
+                float b = lutB[buffer[q]];
+                float g = lutG[buffer[q + 1]];
+                float r = lutR[buffer[q + 2]];
                 if (sat != 1.0f)
                 {
                     float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
@@ -380,75 +392,57 @@ public static class PhotoOps
                     g = lum + (g - lum) * sat;
                     r = lum + (r - lum) * sat;
                 }
-                q[0] = ClampByte(b);
-                q[1] = ClampByte(g);
-                q[2] = ClampByte(r);
+                buffer[q] = ClampByte(b);
+                buffer[q + 1] = ClampByte(g);
+                buffer[q + 2] = ClampByte(r);
             }
-        }
+        });
     }
 
-    public static unsafe void ApplyTone(byte[] buffer, PhotoAdjustments a, ManualStretchMap? manual = null)
+    private static readonly float[] Lin8Lut = BuildLin8Lut();
+    private static readonly float[] Enc4096Lut = BuildEnc4096Lut();
+
+    private static float[] BuildLin8Lut()
+    {
+        var l = new float[256];
+        for (int i = 0; i < 256; i++) l[i] = (float)Math.Pow(i / 255.0, 2.2);
+        return l;
+    }
+
+    private static float[] BuildEnc4096Lut()
+    {
+        var l = new float[4097];
+        for (int i = 0; i <= 4096; i++) l[i] = (float)Math.Pow(i / 4096.0, 1.0 / 2.2);
+        return l;
+    }
+
+    public static void ApplyTone(byte[] buffer, PhotoAdjustments a, ManualStretchMap? manual = null)
     {
         double ev = Math.Clamp(a.Exposure, -5.0, 5.0);
         bool manualActive = manual is { HasEffect: true };
         bool toneFlat = Math.Abs(ev) <= 0.0005 && ToneNeutral(a.Contrast, a.Whites, a.Blacks);
         if (toneFlat && !manualActive) return;
-        float gain = (float)Math.Pow(2.0, ev);
-
-        if (toneFlat)
-        {
-            float[] lut0 = GetToneLut(a.Contrast, a.Whites, a.Blacks, scene: false, manual);
-
-            var linLut0 = new float[256];
-            for (int i = 0; i < 256; i++) linLut0[i] = (float)Math.Pow(i / 255.0, 2.2);
-            const int encN0 = 4097;
-            var encLut0 = new float[encN0];
-            for (int i = 0; i <= 4096; i++) encLut0[i] = (float)Math.Pow(i / 4096.0, 1.0 / 2.2);
-
-            fixed (byte* p = buffer)
-            {
-                byte* end = p + buffer.Length;
-                for (byte* q = p; q < end; q += 4)
-                {
-                    int lr = q[2];
-                    int lg = q[1];
-                    int lb = q[0];
-                    float yl = 0.2126f * linLut0[lr] + 0.7152f * linLut0[lg] + 0.0722f * linLut0[lb];
-                    float o = ToneLutEvF(yl, lut0);
-                    float scale = o <= 0.0f ? 0.0f : o / MathF.Max(yl, 1e-7f);
-                    q[2] = ClampByte(enc(lr, linLut0, encLut0, scale) * 255f);
-                    q[1] = ClampByte(enc(lg, linLut0, encLut0, scale) * 255f);
-                    q[0] = ClampByte(enc(lb, linLut0, encLut0, scale) * 255f);
-                }
-            }
-            return;
-        }
+        float gain = toneFlat ? 1f : (float)Math.Pow(2.0, ev);
+        bool useGain = !toneFlat;
 
         float[] lut = GetToneLut(a.Contrast, a.Whites, a.Blacks, scene: false, manual);
+        float[] linLut = Lin8Lut, encLut = Enc4096Lut;
 
-        var linLut = new float[256];
-        for (int i = 0; i < 256; i++) linLut[i] = (float)Math.Pow(i / 255.0, 2.2);
-        const int encN = 4097;
-        var encLut = new float[encN];
-        for (int i = 0; i <= 4096; i++) encLut[i] = (float)Math.Pow(i / 4096.0, 1.0 / 2.2);
-
-        fixed (byte* p = buffer)
+        ForPixels(buffer.Length / 4, (s0, e0) =>
         {
-            byte* end = p + buffer.Length;
-            for (byte* q = p; q < end; q += 4)
+            for (int q = s0 * 4, end = e0 * 4; q < end; q += 4)
             {
-                int lr = q[2];
-                int lg = q[1];
-                int lb = q[0];
+                int lb = buffer[q];
+                int lg = buffer[q + 1];
+                int lr = buffer[q + 2];
                 float yl = 0.2126f * linLut[lr] + 0.7152f * linLut[lg] + 0.0722f * linLut[lb];
-                float yl2 = yl * gain;
-                float o = ToneLutEvF(yl2, lut);
+                float o = ToneLutEvF(useGain ? yl * gain : yl, lut);
                 float scale = o <= 0.0f ? 0.0f : o / MathF.Max(yl, 1e-7f);
-                q[2] = ClampByte(enc(lr, linLut, encLut, scale) * 255f);
-                q[1] = ClampByte(enc(lg, linLut, encLut, scale) * 255f);
-                q[0] = ClampByte(enc(lb, linLut, encLut, scale) * 255f);
+                buffer[q + 2] = ClampByte(enc(lr, linLut, encLut, scale) * 255f);
+                buffer[q + 1] = ClampByte(enc(lg, linLut, encLut, scale) * 255f);
+                buffer[q] = ClampByte(enc(lb, linLut, encLut, scale) * 255f);
             }
-        }
+        });
     }
 
     private static float enc(int v, float[] linLut, float[] encLut, float scale)
@@ -482,16 +476,13 @@ public static class PhotoOps
         return (byte)(i < 0 ? 0 : i > 255 ? 255 : i);
     }
 
-    private static unsafe void ComputeLuma(byte[] buffer, float[] lum, int w, int h)
+    private static void ComputeLuma(byte[] buffer, float[] lum, int w, int h)
     {
-        fixed (byte* p = buffer)
-        fixed (float* lp = lum)
+        ForPixels(lum.Length, (s0, e0) =>
         {
-            float* l = lp;
-            byte* end = p + buffer.Length;
-            for (byte* q = p; q < end; q += 4, l++)
-                *l = 0.2126f * q[2] + 0.7152f * q[1] + 0.0722f * q[0];
-        }
+            for (int i = s0, q = s0 * 4; i < e0; i++, q += 4)
+                lum[i] = 0.2126f * buffer[q + 2] + 0.7152f * buffer[q + 1] + 0.0722f * buffer[q];
+        });
     }
 
     public static void ApplyShadowsHighlights(byte[] buffer, int w, int h, double highlights, double shadows)
@@ -560,7 +551,7 @@ public static class PhotoOps
         });
     }
 
-    public static unsafe void ApplySharpen(byte[] buffer, int w, int h, double sharpen)
+    public static void ApplySharpen(byte[] buffer, int w, int h, double sharpen)
     {
         double amt = Math.Clamp(sharpen, 0.0, 1.5);
         if (amt <= 0.0005) return;
@@ -574,26 +565,22 @@ public static class PhotoOps
         BoxBlurFloatPass(low, low2, w, h, r, vertical: true);
 
         float a = (float)(amt * 1.15);
-        fixed (byte* p = buffer)
-        fixed (float* lp = lum, op = low2)
+        ForPixels(w * h, (s0, e0) =>
         {
-            float* l = lp;
-            float* o = op;
-            byte* end = p + buffer.Length;
-            for (byte* q = p; q < end; q += 4, l++, o++)
+            for (int i = s0, q = s0 * 4; i < e0; i++, q += 4)
             {
-                float delta = (*l - *o) * a;
-                q[0] = ClampByte(q[0] + delta);
-                q[1] = ClampByte(q[1] + delta);
-                q[2] = ClampByte(q[2] + delta);
+                float delta = (lum[i] - low2[i]) * a;
+                buffer[q] = ClampByte(buffer[q] + delta);
+                buffer[q + 1] = ClampByte(buffer[q + 1] + delta);
+                buffer[q + 2] = ClampByte(buffer[q + 2] + delta);
             }
-        }
+        });
     }
 
     public static double ClarityRadius(int w, int h) =>
         Math.Clamp((int)Math.Round(Math.Min(w, h) * 0.012), 3, 60);
 
-    public static unsafe void ApplyClarity(byte[] buffer, int w, int h, double clarity)
+    public static void ApplyClarity(byte[] buffer, int w, int h, double clarity)
     {
         double amt = Math.Clamp(clarity, -1.0, 1.0);
         if (Math.Abs(amt) <= 0.0005) return;
@@ -607,57 +594,54 @@ public static class PhotoOps
         BoxBlurFloatPass(low, low2, w, h, r, vertical: true);
 
         float a = (float)(1.5 * amt);
-        fixed (byte* p = buffer)
-        fixed (float* lp = lum, op = low2)
+        ForPixels(w * h, (s0, e0) =>
         {
-            float* l = lp;
-            float* o = op;
-            byte* end = p + buffer.Length;
-            for (byte* q = p; q < end; q += 4, l++, o++)
+            for (int i = s0, q = s0 * 4; i < e0; i++, q += 4)
             {
-                float v = *l / 255.0f;
+                float v = lum[i] / 255.0f;
                 float mid = 1.0f - (2.0f * v - 1.0f) * (2.0f * v - 1.0f);
-                float delta = (*l - *o) * a * (0.25f + 0.75f * mid);
-                q[0] = ClampByte(q[0] + delta);
-                q[1] = ClampByte(q[1] + delta);
-                q[2] = ClampByte(q[2] + delta);
+                float delta = (lum[i] - low2[i]) * a * (0.25f + 0.75f * mid);
+                buffer[q] = ClampByte(buffer[q] + delta);
+                buffer[q + 1] = ClampByte(buffer[q + 1] + delta);
+                buffer[q + 2] = ClampByte(buffer[q + 2] + delta);
             }
-        }
+        });
     }
 
-    private static unsafe void BoxBlurFloatPass(float[] src, float[] dst, int w, int h, int r, bool vertical)
+    /// <summary>One pass of a box blur; rows (or columns) are independent, so they run on all cores.</summary>
+    private static void BoxBlurFloatPass(float[] src, float[] dst, int w, int h, int r, bool vertical)
     {
-        fixed (float* srcP = src, dstP = dst)
+        float wf = 2 * r + 1;
+        if (!vertical)
         {
-            float wf = 2 * r + 1;
-            if (!vertical)
+            Parallel.For(0, h, y =>
             {
-                for (int y = 0; y < h; y++)
-                {
-                    float* row = srcP + y * w;
-                    float* outRow = dstP + y * w;
-                    float s = 0;
-                    for (int x = -r; x <= r; x++) s += row[ClampI(x, 0, w - 1)];
-                    for (int x = 0; x < w; x++)
-                    {
-                        outRow[x] = s / wf;
-                        s += row[ClampI(x + r + 1, 0, w - 1)] - row[ClampI(x - r, 0, w - 1)];
-                    }
-                }
-            }
-            else
-            {
+                int row = y * w;
+                float s = 0;
+                for (int x = -r; x <= r; x++) s += src[row + ClampI(x, 0, w - 1)];
                 for (int x = 0; x < w; x++)
                 {
+                    dst[row + x] = s / wf;
+                    s += src[row + ClampI(x + r + 1, 0, w - 1)] - src[row + ClampI(x - r, 0, w - 1)];
+                }
+            });
+        }
+        else
+        {
+            const int Cols = 64;
+            Parallel.For(0, (w + Cols - 1) / Cols, c =>
+            {
+                for (int x = c * Cols, xe = Math.Min(w, x + Cols); x < xe; x++)
+                {
                     float s = 0;
-                    for (int y = -r; y <= r; y++) s += srcP[ClampI(y, 0, h - 1) * w + x];
+                    for (int y = -r; y <= r; y++) s += src[ClampI(y, 0, h - 1) * w + x];
                     for (int y = 0; y < h; y++)
                     {
-                        dstP[y * w + x] = s / wf;
-                        s += srcP[ClampI(y + r + 1, 0, h - 1) * w + x] - srcP[ClampI(y - r, 0, h - 1) * w + x];
+                        dst[y * w + x] = s / wf;
+                        s += src[ClampI(y + r + 1, 0, h - 1) * w + x] - src[ClampI(y - r, 0, h - 1) * w + x];
                     }
                 }
-            }
+            });
         }
     }
 

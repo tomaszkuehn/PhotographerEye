@@ -57,6 +57,8 @@ public partial class MainWindow : Window
     private sealed record RenderedSnap(string Path, EyeState State, double FileBaseEv, double[][]? FileCurve, BitmapSource Bitmap, Size Box);
     private sealed record PreviewCopy(Raw16Image Src, int Long, Raw16Image Copy);
     private volatile PreviewCopy? _previewCopy;
+    private sealed record PreviewCopy8(BitmapSource Src, int Long, BitmapSource Copy);
+    private volatile PreviewCopy8? _previewCopy8;
     /// <summary>Longer side the last RAW render used (0 = full image).</summary>
     private int _previewLongUsed;
     private readonly StageCache _stageCache = new();
@@ -79,6 +81,13 @@ public partial class MainWindow : Window
     private int _histSeq;
     private bool _showHistogram;
     private bool _compareOn;
+    /// <summary>Compare was switched on with the toggle key (stays on until toggled off), not by holding Space / the button.</summary>
+    private bool _compareToggled;
+    /// <summary>The original with the current geometry, kept while the decoded bitmap and the geometry are unchanged.</summary>
+    private (BitmapSource Base, GeoState Geo, Size Box, BitmapSource Bmp, Size GBox)? _beforeShown;
+    /// <summary>The finished render that was on screen when compare was switched on; shown again at once when it goes off.</summary>
+    private (BitmapSource Base, BitmapSource Bmp, Size Box, HistogramData? Hist)? _afterShown;
+    private HistogramData? _lastHist;
     private MonoMode _monoMode = MonoMode.None;
     private int _monoSeed;
     private CancellationTokenSource? _redecodeCts;
@@ -299,6 +308,10 @@ public partial class MainWindow : Window
         // Stage caches of the previous photo (CPU buffers now, GPU buffers off the UI thread).
         _stageCache.Clear();
         _previewCopy = null;
+        _previewCopy8 = null;
+        _beforeShown = null;
+        _afterShown = null;
+        AdjustmentsProcessor.ClearDenoiseCache();
         Adjust16.ClearStageCaches();
         _ = Task.Run(Adjust16.ReleaseDisplayBuffers);
         _baseInfo = null;
@@ -490,11 +503,11 @@ public partial class MainWindow : Window
         if (_currentPath is null || baseBitmap is null || _baseInfo is not ImageInfo info) return;
         if (!_baseIsFull) return;
 
-        if (_baseRaw16 is { } r16 && _previewLongUsed > 0)
+        if (_previewLongUsed > 0)
         {
             // Zoomed in past the preview copy: render again with more pixels (or the full image).
             var nbox = _baseNativeBox.Width > 0 ? _baseNativeBox : info.DisplaySize;
-            int want = PreviewTargetLong(r16, nbox);
+            int want = _baseRaw16 is { } r16 ? PreviewTargetLong(r16, nbox) : PreviewTargetLong8(baseBitmap, nbox);
             if (want == 0 || want > _previewLongUsed) RequestRender();
         }
         var box = GetViewportBox(FullMultiplier());
@@ -548,6 +561,7 @@ public partial class MainWindow : Window
         var raw = _baseBitmap;
         var raw16 = _baseRaw16;
         if (raw is null) return;
+        if (_compareOn) _afterShown = null; // something changed while the original is shown: render again when compare ends
         var box = _baseNativeBox.Width > 0 ? _baseNativeBox : info.DisplaySize;
         var displayGeo = _cropMode ? _geo with { CropX = 0.0, CropY = 0.0, CropW = 1.0, CropH = 1.0 } : _geo;
 
@@ -588,12 +602,14 @@ public partial class MainWindow : Window
         double baseEv = CurrentBaseEv();
         var toneCurve = CurrentCurve();
         int fullW = info.Width, fullH = info.Height;
-        int previewLong = raw16 is not null ? PreviewTargetLong(raw16, box) : 0;
-        if (raw16 is not null) _previewLongUsed = previewLong;
+        // 8-bit photos (JPEG ...) get a preview copy as large as the screen shows, like RAW: a slider move renders
+        // that copy, the full image is rendered when zoomed in, saved or exported.
+        int previewLong = raw16 is not null ? PreviewTargetLong(raw16, box) : PreviewTargetLong8(raw, box);
+        _previewLongUsed = previewLong;
         var src16 = raw16 is null ? null : PreviewSource16(raw16, previewLong, peekOnly: true);
-        int bufLong = raw16 is not null
-            ? (previewLong > 0 ? previewLong : Math.Max(raw16.W, raw16.H))
-            : Math.Max(raw.PixelWidth, raw.PixelHeight);
+        var pre8 = raw16 is null ? PreviewSource8(raw, previewLong, peekOnly: true) : null;
+        int bufLong = previewLong > 0 ? previewLong
+            : raw16 is not null ? Math.Max(raw16.W, raw16.H) : Math.Max(raw.PixelWidth, raw.PixelHeight);
         double pScale = Math.Min(1.0, bufLong / (double)Math.Max(1, Math.Max(fullW, fullH)));
         var job = PluginJob(preview: true, pScale, ct);
         var mono = _monoMode;
@@ -659,15 +675,18 @@ public partial class MainWindow : Window
                 }
 
                 var sw8 = System.Diagnostics.Stopwatch.StartNew();
-                var src8 = PluginPipeline.ApplyBitmapLinearStages(raw, job, fullW, fullH) ?? raw;
-                var processed = Correct8(src8, extra, s, g, manual, mono, seed, job, fullW, fullH, out var hist8, out bool blended8);
+                var work8 = pre8 ?? PreviewSource8(raw, previewLong, peekOnly: false)!;
+                long down8Ms = sw8.ElapsedMilliseconds;
+                if (ct.IsCancellationRequested) return;
+                var src8 = _stageCache.Linear8(work8, job, fullW, fullH);
+                var processed = Correct8(src8, extra, s, g, manual, mono, seed, job, fullW, fullH, out var hist8, out bool blended8, _stageCache);
                 if (processed is null || ct.IsCancellationRequested) return;
                 BitmapSource processedOut = processed;
                 var post8 = PluginPipeline.ApplyBitmap(processedOut, FilterStage.Display, job, fullW, fullH);
                 bool postRan8 = post8 is not null || blended8;
                 processedOut = post8 ?? processedOut;
                 sw8.Stop();
-                Debug.Log($"APPLY: {sw8.ElapsedMilliseconds} ms size={raw.PixelWidth}x{raw.PixelHeight} s={s:0.##} g={g:0.##} manual={manual} mono={mono:D} extra={extra is not null} plugins={job.Report.Ran}");
+                Debug.Log($"APPLY: {sw8.ElapsedMilliseconds} ms (downscale {down8Ms}) size={work8.PixelWidth}x{work8.PixelHeight} of {raw.PixelWidth}x{raw.PixelHeight} s={s:0.##} g={g:0.##} manual={manual} mono={mono:D} extra={extra is not null} plugins={job.Report.Ran}");
                 var (gprocessed, gbox8) = PhotoGeo.Apply(processedOut, box, displayGeo);
                 if (runOutput)
                 {
@@ -711,6 +730,25 @@ public partial class MainWindow : Window
     {
         double boxLong = Math.Max(box.Width, box.Height);
         return PreviewQuality.TargetLong(_previewQuality, boxLong, Viewer.Zoom, Math.Max(full.W, full.H));
+    }
+
+    /// <summary>Longer side of the live preview copy of an 8-bit photo (0 = render the full bitmap).</summary>
+    private int PreviewTargetLong8(BitmapSource full, Size box)
+    {
+        double boxLong = Math.Max(box.Width, box.Height);
+        return PreviewQuality.TargetLong(_previewQuality, boxLong, Viewer.Zoom, Math.Max(full.PixelWidth, full.PixelHeight));
+    }
+
+    /// <summary>8-bit counterpart of <see cref="PreviewSource16"/>: the cached downscaled copy of the decoded bitmap.</summary>
+    private BitmapSource? PreviewSource8(BitmapSource full, int targetLong, bool peekOnly)
+    {
+        if (targetLong <= 0) return full;
+        var c = _previewCopy8;
+        if (c is not null && ReferenceEquals(c.Src, full) && c.Long == targetLong) return c.Copy;
+        if (peekOnly) return null;
+        var copy = AdjustmentsProcessor.Downscale(full, targetLong);
+        _previewCopy8 = new PreviewCopy8(full, targetLong, copy);
+        return copy;
     }
 
     /// <summary>
@@ -819,6 +857,7 @@ public partial class MainWindow : Window
     private void ApplyHistogram(string path, HistogramData? hist)
     {
         if (!IsCurrent(path)) return;
+        if (!_compareOn) _lastHist = hist;
         if (hist is not null) HistogramPanel.SetHistogram(hist.Lum, hist.R, hist.G, hist.B);
         HistHost.Visibility = hist is not null && _showHistogram && RightPanel.Visibility == Visibility.Visible
             ? Visibility.Visible
@@ -1256,29 +1295,59 @@ public partial class MainWindow : Window
 
     private void OnCompareLostCapture(object sender, MouseEventArgs e) => SetCompare(false);
 
-    private void SetCompare(bool on)
+    private void SetCompare(bool on, bool toggled = false)
     {
         if (_compareOn == on) return;
+        if (on && _baseBitmap is null) return;
         _compareOn = on;
+        _compareToggled = on && toggled;
+        BtnCompare.Foreground = (Brush)FindResource(on ? "AccentBrush" : "ForegroundBrush");
         ApplyCompare();
     }
 
+    /// <summary>Before / after with one key press: switches the original on, the next press brings the edits back.</summary>
+    private void ToggleCompare() => SetCompare(!_compareOn, toggled: true);
+
+    /// <summary>
+    /// Shows the original (compare on) or the edited photo again (off). Both sides are kept as finished bitmaps, so the
+    /// switch only swaps what is on screen: the render that was shown when compare started comes back at once unless
+    /// something changed in between, and the original is computed once per geometry.
+    /// </summary>
     private void ApplyCompare()
     {
-        if (_baseBitmap is null || _baseInfo is not ImageInfo info || _currentPath is null) return;
-        var box = _baseNativeBox.Width > 0 ? _baseNativeBox : info.DisplaySize;
-        var (dsp, gbox) = PhotoGeo.Apply(_baseBitmap, box, _geo);
-        SetDisplayed(dsp, gbox);
+        if (_baseBitmap is not { } baseBmp || _baseInfo is not ImageInfo info || _currentPath is null) return;
         if (_compareOn)
         {
+            bool settled = RenderIdle; // nothing on its way: what is on screen is the finished render
+            _afterShown = settled ? (baseBmp, _lastDisplayed!, _lastDisplayedBox, _lastHist) : null;
+            var box = _baseNativeBox.Width > 0 ? _baseNativeBox : info.DisplaySize;
+            BitmapSource dsp;
+            Size gbox;
+            if (_beforeShown is { } b && ReferenceEquals(b.Base, baseBmp) && b.Geo == _geo && b.Box == box) (dsp, gbox) = (b.Bmp, b.GBox);
+            else
+            {
+                (dsp, gbox) = PhotoGeo.Apply(baseBmp, box, _geo);
+                _beforeShown = (baseBmp, _geo, box, dsp, gbox);
+            }
+            SetDisplayed(dsp, gbox);
             UpdateHistogram(_currentPath, dsp);
-            SetStatus("Compare — original without edits", error: false);
+            SetStatus(_compareToggled ? "Compare — original without edits (\\ brings the edits back)" : "Compare — original without edits", error: false);
+            return;
+        }
+        Interlocked.Increment(ref _histSeq); // a histogram of the original still on its way is not shown
+        if (_afterShown is { } a && ReferenceEquals(a.Base, baseBmp))
+        {
+            _afterShown = null;
+            SetDisplayed(a.Bmp, a.Box);
+            if (a.Hist is not null) ApplyHistogram(_currentPath, a.Hist);
+            else UpdateHistogram(_currentPath, a.Bmp);
         }
         else
         {
+            _afterShown = null;
             ReapplyAdjustments();
-            SetStatus("Ready", error: false);
         }
+        SetStatus("Ready", error: false);
     }
 
     private void OnCropClick(object sender, RoutedEventArgs e) => SetCropMode(!_cropMode);
@@ -2391,7 +2460,7 @@ public partial class MainWindow : Window
 
     private void OnPreviewKeyUp(object sender, KeyEventArgs e)
     {
-        if (e.Key is Key.Space && _compareOn)
+        if (e.Key is Key.Space && _compareOn && !_compareToggled)
         {
             SetCompare(false);
             e.Handled = true;
@@ -2527,10 +2596,17 @@ public partial class MainWindow : Window
                 e.Handled = true;
                 break;
             case Key.Space:
-                if (_baseBitmap is not null)
+                if (_baseBitmap is not null && !e.IsRepeat)
                 {
-                    SetCompare(true);
+                    // held: the original while the key is down; with the toggle on, Space also brings the edits back
+                    if (_compareToggled) SetCompare(false);
+                    else SetCompare(true);
                 }
+                e.Handled = true;
+                break;
+            case Key.Oem5:
+            case Key.OemBackslash:
+                if (_baseBitmap is not null && !e.IsRepeat) ToggleCompare();
                 e.Handled = true;
                 break;
         }

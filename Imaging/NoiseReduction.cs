@@ -167,12 +167,13 @@ public static class NoiseReduction
         var sig = new float[Bins];
         var ok = new bool[Bins];
         int minCount = Math.Max(64, bins.Length / 2000);
-        for (int b = 0; b < Bins; b++)
+        // the bands are independent: their quantiles run side by side
+        Parallel.For(0, Bins, b =>
         {
-            if (counts[b] < minCount) continue;
+            if (counts[b] < minCount) return;
             sig[b] = Quantile(groups[b], 0.25f) / Q25;
             ok[b] = true;
-        }
+        });
         // The pooled quantile is only robust while texture is a minority of the band. Block RMS
         // (4x4 grid points, spaced at least the wavelet step apart so samples are near-independent)
         // stays robust far beyond that: flat blocks cluster tightly around the noise level and a low
@@ -194,11 +195,11 @@ public static class NoiseReduction
                     }
                 blocks[bins[(by + 2 * m) * grid.Nx + bx + 2 * m]].Add(MathF.Sqrt(ss / 16f));
             }
-        for (int b = 0; b < Bins; b++)
+        Parallel.For(0, Bins, b =>
         {
-            if (!ok[b] || blocks[b].Count < 16) continue;
+            if (!ok[b] || blocks[b].Count < 16) return;
             sig[b] = MathF.Min(sig[b], 1.2f * Quantile(blocks[b].ToArray(), 0.2f) / 0.835f);
-        }
+        });
         float floor = MinSigma * ScaleNoise[Math.Min(scale, ScaleNoise.Length - 1)] / ScaleNoise[0];
         // A band made only of edges or texture (e.g. transition pixels between two flat areas, or a
         // stripe pattern whose local mean has its own brightness) has no flat block and shows up as a
@@ -229,7 +230,7 @@ public static class NoiseReduction
             for (int a = 1; a < Bins; a++)
                 if (ok[a] && a != b) sig[b] = MathF.Min(sig[b], MathF.Max(raw[a], floor) * MathF.Pow(2f, Math.Abs(a - b)));
         }
-        float all = Quantile(absDetail, 0.25f) / Q25;
+        float all = Array.TrueForAll(ok, x => x) ? 0f : Quantile(absDetail, 0.25f) / Q25; // only read for a band without enough samples
         for (int b = 0; b < Bins; b++)
         {
             if (ok[b]) continue;
@@ -252,12 +253,40 @@ public static class NoiseReduction
         return r;
     }
 
+    /// <summary>
+    /// The value a full sort would put at position q * length. Found by selection (the array is only partly ordered),
+    /// which is several times faster than sorting; the noise estimate calls this for every scale of every plane.
+    /// </summary>
     private static float Quantile(float[] v, float q)
     {
         if (v.Length == 0) return 0f;
         var c = (float[])v.Clone();
-        Array.Sort(c);
-        return c[Math.Min((int)(q * c.Length), c.Length - 1)];
+        int k = Math.Min((int)(q * c.Length), c.Length - 1);
+        int lo = 0, hi = c.Length - 1;
+        while (hi - lo > 16)
+        {
+            // median of three as the pivot, then Hoare partition
+            int mid = lo + ((hi - lo) >> 1);
+            float a = c[lo], b = c[mid], d = c[hi];
+            float pivot = a < b ? (b < d ? b : (a < d ? d : a)) : (a < d ? a : (b < d ? d : b));
+            int i = lo, j = hi;
+            while (i <= j)
+            {
+                while (c[i] < pivot) i++;
+                while (c[j] > pivot) j--;
+                if (i <= j)
+                {
+                    (c[i], c[j]) = (c[j], c[i]);
+                    i++;
+                    j--;
+                }
+            }
+            if (k <= j) hi = j;
+            else if (k >= i) lo = i;
+            else return c[k]; // between the two parts: equal to the pivot
+        }
+        Array.Sort(c, lo, hi - lo + 1);
+        return c[k];
     }
 
     // Local luma that picks the noise band: the Y plane smoothed by two a trous levels (~9x9),

@@ -207,46 +207,128 @@ public partial class MainWindow
         path, RawDecoder.IsRaw(path), ShadowSlider.Value / 100.0, GammaSlider.Value, HistogramPanel.Snapshot(), PanelExtras(),
         _monoMode, _monoSeed, CurrentCurve(), CurrentBaseEv(), _geo, PluginJob(false, 1.0, CancellationToken.None));
 
+    private static string F(double v) => v.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+
+    private static void KnotsKey(System.Text.StringBuilder sb, IReadOnlyList<StretchKnot>? knots)
+    {
+        if (knots is null) return;
+        foreach (var k in knots) sb.Append(F(k.In)).Append(':').Append(F(k.Out)).Append(' ');
+    }
+
+    /// <summary>Text key of everything a tone pass depends on besides its input buffer and the camera curve (pass cache).</summary>
+    private static string PassKey(PhotoAdjustments? a, double s, double g, ManualStretchMap? manual, MonoMode mono, int seed)
+    {
+        var sb = new System.Text.StringBuilder(160);
+        sb.Append(F(s)).Append('|').Append(F(g)).Append('|').Append((int)mono).Append('|').Append(mono == MonoMode.TriX ? seed : 0).Append('|');
+        KnotsKey(sb, manual?.Knots);
+        sb.Append('|');
+        if (a is not null)
+        {
+            sb.Append(F(a.Exposure)).Append(',').Append(F(a.Contrast)).Append(',').Append(F(a.Temperature)).Append(',').Append(F(a.Tint)).Append(',')
+              .Append(F(a.Saturation)).Append(',').Append(F(a.Clarity)).Append(',').Append(F(a.Sharpen)).Append(',').Append(F(a.Highlights)).Append(',')
+              .Append(F(a.Whites)).Append(',').Append(F(a.Blacks)).Append(',').Append(F(a.Dehaze)).Append(',').Append(F(a.Denoise)).Append(',')
+              .Append(F(a.ColorNoise)).Append('|');
+            if (a.Curves is { } c)
+                foreach (var ch in new[] { c.R, c.G, c.B })
+                {
+                    KnotsKey(sb, ch.Knots);
+                    sb.Append('/');
+                    KnotsKey(sb, ch.Levels);
+                    sb.Append(';');
+                }
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// The tone pass gives each pixel a value that depends on that pixel only (no blur-based step, no grain), so a part of
+    /// the photo rendered alone equals the same part of the whole render.
+    /// </summary>
+    private static bool PointwisePass(PhotoAdjustments? a, double s, MonoMode mono) =>
+        Math.Abs(s) <= 0.0001 && mono != MonoMode.TriX &&
+        (a is null || (Math.Abs(a.Clarity) <= 0.0005 && a.Sharpen <= 0.0005 && Math.Abs(a.Highlights) <= 0.0005
+                       && !NoiseReduction.Active(a.Denoise, a.ColorNoise)));
+
+    /// <summary>The mask rectangle is small enough for rendering only that part to pay off.</summary>
+    private static bool WorthCrop(AdjustMask.Rendered m, int w, int h) =>
+        !m.Whole && (long)m.W * m.H <= (long)w * h * 7 / 10;
+
     /// <summary>
     /// Exposure/white balance gain, SceneLinear plugins and the Adjust16 tone pass with the whole-photo values. For each
     /// mask that has values of its own (<see cref="PluginRenderJob.AdjustMaskExtras"/>) the render with the combined
-    /// values is added in by that mask (<paramref name="blended"/>; the histogram is then not computed).
+    /// values is added in by that mask (<paramref name="blended"/>; the histogram is then not computed). A mask pass
+    /// renders only the rectangle around the mask when its steps are per-pixel (<see cref="PointwisePass"/>); in the
+    /// live preview finished passes are kept (<see cref="StageCache.Pass"/>), so changing one mask's values renders
+    /// that mask only.
     /// </summary>
     private static Raw16Image Correct16(Raw16Image raw16, double baseEv, PhotoAdjustments? extra, double s, double g, ManualStretchMap? manual,
         MonoMode mono, int seed, CameraToneCurve? curve, PluginRenderJob job, int fullW, int fullH, CancellationToken ct,
         out HistogramData? hist, out bool blended, StageCache? cache = null)
     {
+        double ev0 = extra?.Exposure ?? 0.0, temp0 = extra?.Temperature ?? 0.0, tint0 = extra?.Tint ?? 0.0;
         // Live preview: gain, Base and SceneLinear plugins reused while their inputs are unchanged.
         Raw16Image rendered = cache is not null
-            ? cache.Linear(raw16, baseEv, extra?.Exposure ?? 0.0, extra?.Temperature ?? 0.0, extra?.Tint ?? 0.0, job, fullW, fullH, ct)
-            : StageCache.LinearUncached(raw16, baseEv, extra?.Exposure ?? 0.0, extra?.Temperature ?? 0.0, extra?.Tint ?? 0.0, job, fullW, fullH, ct);
+            ? cache.Linear(raw16, baseEv, ev0, temp0, tint0, job, fullW, fullH, ct)
+            : StageCache.LinearUncached(raw16, baseEv, ev0, temp0, tint0, job, fullW, fullH, ct);
         var extra2 = StripExposureTemp(extra);
-        var corrected = Adjust16.TryApplyGpu(rendered, s, g, manual, out hist, mono: mono, grainSeed: seed, extra: extra2, ct: ct, cameraTone: curve)
-            ?? Adjust16.Apply(rendered, s, g, manual, out hist, mono: mono, grainSeed: seed, extra: extra2, ct: ct, cameraTone: curve);
+
+        (Raw16Image, HistogramData?) Tone(Raw16Image input, PhotoAdjustments? x)
+        {
+            var o = Adjust16.TryApplyGpu(input, s, g, manual, out var h, mono: mono, grainSeed: seed, extra: x, ct: ct, cameraTone: curve)
+                ?? Adjust16.Apply(input, s, g, manual, out h, mono: mono, grainSeed: seed, extra: x, ct: ct, cameraTone: curve);
+            ct.ThrowIfCancellationRequested();
+            return (o, h);
+        }
+
+        bool masks = job.AdjustMaskExtras is { Count: > 0 };
+        Raw16Image corrected;
+        if (cache is not null && masks)
+            corrected = cache.Pass(rendered, curve, "W|" + PassKey(extra2, s, g, manual, mono, seed), (long)rendered.W * rendered.H, () => Tone(rendered, extra2), out hist);
+        else
+            (corrected, hist) = Tone(rendered, extra2);
         blended = false;
         if (job.AdjustMaskExtras is not { Count: > 0 } extras || ct.IsCancellationRequested) return corrected;
 
-        var result = corrected;
+        int w = corrected.W, h = corrected.H;
+        bool linearPlugins = job.Has(FilterStage.Base) || job.Has(FilterStage.SceneLinear);
+        string linKey = cache is null ? "" : F(baseEv) + "|" + F(job.Scale) + "|" + fullW + "x" + fullH + "|"
+            + (linearPlugins ? job.State.StageKey(job.Registry, FilterStage.Base) + "\n" + job.State.StageKey(job.Registry, FilterStage.SceneLinear) : "");
+        Raw16Image? result = null;
         PluginImage? neutralImg = null; // the whole-photo render converted once, all masks compute their area on it
         foreach (var (key, mx) in extras)
         {
             if (AdjustMask.For(job.State, key) is not { } amask) continue;
-            var maskedIn = rendered;
-            if (Math.Abs(mx.Exposure - (extra?.Exposure ?? 0.0)) > 1e-9 || Math.Abs(mx.Temperature - (extra?.Temperature ?? 0.0)) > 1e-9
-                || Math.Abs(mx.Tint - (extra?.Tint ?? 0.0)) > 1e-9)
-            {
-                maskedIn = StageCache.LinearUncached(raw16, baseEv, mx.Exposure, mx.Temperature, mx.Tint, job, fullW, fullH, ct);
-            }
+            var mask = AdjustMask.RenderMask(amask, () => neutralImg ??= PluginPipeline.FromRaw16(corrected), w, h, job, fullW, fullH);
+            if (mask.Failed || mask.Empty) continue;
             var mx2 = StripExposureTemp(mx);
-            var masked = Adjust16.TryApplyGpu(maskedIn, s, g, manual, out _, mono: mono, grainSeed: seed, extra: mx2, ct: ct, cameraTone: curve)
-                ?? Adjust16.Apply(maskedIn, s, g, manual, out _, mono: mono, grainSeed: seed, extra: mx2, ct: ct, cameraTone: curve);
+            bool sameLinear = Math.Abs(mx.Exposure - ev0) <= 1e-9 && Math.Abs(mx.Temperature - temp0) <= 1e-9 && Math.Abs(mx.Tint - tint0) <= 1e-9;
+            bool crop = PointwisePass(mx2, s, mono) && WorthCrop(mask, w, h);
+            int cx = crop ? mask.X : 0, cy = crop ? mask.Y : 0, cw = crop ? mask.W : w, chh = crop ? mask.H : h;
+
+            (Raw16Image, HistogramData?) Make()
+            {
+                Raw16Image input;
+                if (sameLinear) input = crop ? rendered.Crop(cx, cy, cw, chh) : rendered;
+                else if (crop && !linearPlugins) input = LinearRender.ApplyGain(raw16.Crop(cx, cy, cw, chh), baseEv + mx.Exposure, mx.Temperature, mx.Tint, ct);
+                else
+                {
+                    var lin = StageCache.LinearUncached(raw16, baseEv, mx.Exposure, mx.Temperature, mx.Tint, job, fullW, fullH, ct);
+                    input = crop ? lin.Crop(cx, cy, cw, chh) : lin;
+                }
+                return Tone(input, mx2);
+            }
+
+            Raw16Image masked = cache is not null
+                ? cache.Pass(raw16, curve, "M|" + linKey + "|" + F(mx.Exposure) + "," + F(mx.Temperature) + "," + F(mx.Tint) + "|"
+                    + PassKey(mx2, s, g, manual, mono, seed) + "|" + cx + "," + cy + "," + cw + "," + chh, (long)cw * chh, Make, out _)
+                : Make().Item1;
             ct.ThrowIfCancellationRequested();
-            neutralImg ??= PluginPipeline.FromRaw16(corrected);
-            result = AdjustMask.Blend16(masked, corrected, amask, job, fullW, fullH, onto: result, neutralImg);
+            result ??= corrected.Copy();
+            AdjustMask.AddInto16(result, masked, cx, cy, corrected, mask);
             hist = null;
             blended = true;
         }
-        return result;
+        return result ?? corrected;
     }
 
     /// <summary>The live preview may run on the GPU end to end: no Base/SceneLinear/Display plugin and no mask with values of its own.</summary>
@@ -255,24 +337,71 @@ public partial class MainWindow
 
     /// <summary>8-bit counterpart of <see cref="Correct16"/>; <paramref name="src"/> already went through SceneLinear.</summary>
     private static BitmapSource? Correct8(BitmapSource src, PhotoAdjustments? extra, double s, double g, ManualStretchMap? manual,
-        MonoMode mono, int seed, PluginRenderJob job, int fullW, int fullH, out HistogramData? hist, out bool blended)
+        MonoMode mono, int seed, PluginRenderJob job, int fullW, int fullH, out HistogramData? hist, out bool blended, StageCache? cache = null)
     {
-        var processed = AdjustmentsProcessor.Apply(src, s, g, manual, out hist, mono: mono, grainSeed: seed, extra: extra);
+        bool masks = job.AdjustMaskExtras is { Count: > 0 };
+        BitmapSource? processed;
+        if (cache is not null && masks && src.IsFrozen)
+        {
+            var hit = cache.Pass<object>(src, null, "W8|" + PassKey(extra, s, g, manual, mono, seed), (long)src.PixelWidth * src.PixelHeight, () =>
+            {
+                var o = AdjustmentsProcessor.Apply(src, s, g, manual, out var h0, mono: mono, grainSeed: seed, extra: extra);
+                return (o ?? (object)"", h0);
+            }, out hist);
+            processed = hit as BitmapSource;
+        }
+        else processed = AdjustmentsProcessor.Apply(src, s, g, manual, out hist, mono: mono, grainSeed: seed, extra: extra);
         blended = false;
         if (processed is null || job.AdjustMaskExtras is not { Count: > 0 } extras || job.Cancel.IsCancellationRequested) return processed;
-        BitmapSource result = processed;
-        PluginImage? neutralImg = null; byte[]? neutralBgra = null; int neutralStride = 0;
+
+        int w = processed.PixelWidth, h = processed.PixelHeight;
+        PluginImage? neutralImg = null;
+        byte[]? neutral = null, result = null;
+        PluginImage Neutral()
+        {
+            if (neutralImg is null)
+            {
+                neutralImg = PluginPipeline.FromBitmap(processed, out var nb, out int ns);
+                if (ns == w * 4) neutral = nb;
+            }
+            return neutralImg;
+        }
         foreach (var (key, mx) in extras)
         {
             if (AdjustMask.For(job.State, key) is not { } amask) continue;
-            var masked = AdjustmentsProcessor.Apply(src, s, g, manual, out _, mono: mono, grainSeed: seed, extra: mx);
-            if (masked is null) continue;
-            if (neutralImg is null) neutralImg = PluginPipeline.FromBitmap(processed, out neutralBgra!, out neutralStride);
-            result = AdjustMask.Blend8(masked, processed, amask, job, fullW, fullH, onto: result, neutralImg, neutralBgra, neutralStride);
+            var mask = AdjustMask.RenderMask(amask, Neutral, w, h, job, fullW, fullH);
+            if (mask.Failed || mask.Empty) continue;
+            bool crop = PointwisePass(mx, s, mono) && WorthCrop(mask, w, h) && src.PixelWidth == w && src.PixelHeight == h;
+            int cx = crop ? mask.X : 0, cy = crop ? mask.Y : 0, cw = crop ? mask.W : w, chh = crop ? mask.H : h;
+
+            (object, HistogramData?) Make()
+            {
+                BitmapSource input = src;
+                if (crop)
+                {
+                    var cb = new CroppedBitmap(src, new Int32Rect(cx, cy, cw, chh));
+                    cb.Freeze();
+                    input = cb;
+                }
+                var o = AdjustmentsProcessor.Apply(input, s, g, manual, out _, mono: mono, grainSeed: seed, extra: mx);
+                return (o is null ? "" : AdjustMask.Bgra(o), null);
+            }
+
+            object got = cache is not null && src.IsFrozen
+                ? cache.Pass<object>(src, null, "M8|" + PassKey(mx, s, g, manual, mono, seed) + "|" + cx + "," + cy + "," + cw + "," + chh, (long)cw * chh, Make, out _)
+                : Make().Item1;
+            if (got is not byte[] masked || masked.Length != cw * chh * 4) continue;
+            if (job.Cancel.IsCancellationRequested) return processed;
+            neutral ??= AdjustMask.Bgra(processed);
+            result ??= (byte[])neutral.Clone();
+            AdjustMask.AddInto8(result, w, h, masked, cx, cy, cw, chh, neutral, mask);
             hist = null;
             blended = true;
         }
-        return result;
+        if (result is null) return processed;
+        var bmp = BitmapSource.Create(w, h, processed.DpiX, processed.DpiY, PixelFormats.Bgra32, null, result, w * 4);
+        bmp.Freeze();
+        return bmp;
     }
 
     private static (Raw16Image? R16, BitmapSource? Bmp) RenderFull(FullSnapshot sn)

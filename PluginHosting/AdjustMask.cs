@@ -134,9 +134,173 @@ public static class AdjustMask
         return bmp;
     }
 
+    /// <summary>A rendered mask: <see cref="M"/> is null with <see cref="Whole"/> (it covers everything); Failed = not usable.</summary>
+    public readonly record struct Rendered(float[]? M, bool Whole, bool Failed, int X, int Y, int W, int H)
+    {
+        /// <summary>No pixel is inside the mask.</summary>
+        public bool Empty => !Whole && (W <= 0 || H <= 0);
+    }
+
+    private static readonly object MaskCacheLock = new();
+    private static readonly List<(string Key, float[] M, int X, int Y, int W, int H)> MaskCache = new();
+    private const int MaskCacheEntries = 8;
+    private const int MaskCacheMaxPixels = 9_000_000;
+    private const long MaskCacheBudget = 16_000_000; // pixels of all kept masks together (4 bytes each)
+
+    /// <summary>Diagnostics for tests: geometric masks reused instead of rendered again.</summary>
+    public static int MaskCacheHits { get; private set; }
+
+    /// <summary>
+    /// The mask of <paramref name="spec"/> on the whole-photo render with the rectangle that holds all its non-zero
+    /// pixels. Geometric masks (radial, linear, brush) depend only on the shape and the size, so the last few are kept
+    /// while the sliders move.
+    /// </summary>
+    public static Rendered RenderMask(MaskSpec spec, Func<PluginImage> neutral, int w, int h, PluginRenderJob job, int fullW, int fullH)
+    {
+        string? key = null;
+        if (MaskRender.IsGeometric(spec.Kind) && (long)w * h <= MaskCacheMaxPixels)
+        {
+            key = w + "x" + h + "|" + System.Text.Json.JsonSerializer.Serialize(spec with { Adjust = null });
+            lock (MaskCacheLock)
+            {
+                for (int i = 0; i < MaskCache.Count; i++)
+                {
+                    var c = MaskCache[i];
+                    if (c.Key != key) continue;
+                    if (i > 0) { MaskCache.RemoveAt(i); MaskCache.Insert(0, c); }
+                    MaskCacheHits++;
+                    return new Rendered(c.M, false, false, c.X, c.Y, c.W, c.H);
+                }
+            }
+        }
+        float[]? m;
+        var ctx = new RenderContext
+        {
+            Stage = FilterStage.Display,
+            Space = PluginColorSpace.Srgb,
+            IsPreview = job.IsPreview,
+            Scale = job.Scale,
+            FullWidth = fullW > 0 ? fullW : w,
+            FullHeight = fullH > 0 ? fullH : h,
+            Meta = job.Meta,
+            Cancel = job.Cancel
+        };
+        try
+        {
+            m = MaskRender.Render(spec, neutral(), ctx, job.Registry);
+        }
+        catch (OperationCanceledException) when (job.Cancel.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            job.Report.Errors.Add($"{Label}: mask failed ({ex.Message})");
+            return new Rendered(null, false, true, 0, 0, 0, 0);
+        }
+        if (m is null) return new Rendered(null, true, false, 0, 0, w, h);
+        if (m.Length < w * h) return new Rendered(null, false, true, 0, 0, 0, 0);
+
+        // rows and columns that hold a non-zero pixel
+        var rowAny = new bool[h];
+        var colMin = new int[h];
+        var colMax = new int[h];
+        Parallel.For(0, h, y =>
+        {
+            int row = y * w, lo = -1, hi = -1;
+            for (int x = 0; x < w; x++)
+                if (m[row + x] > 0f) { if (lo < 0) lo = x; hi = x; }
+            rowAny[y] = lo >= 0;
+            colMin[y] = lo;
+            colMax[y] = hi;
+        });
+        int x0 = int.MaxValue, x1 = -1, y0 = -1, y1 = -1;
+        for (int y = 0; y < h; y++)
+        {
+            if (!rowAny[y]) continue;
+            if (y0 < 0) y0 = y;
+            y1 = y;
+            if (colMin[y] < x0) x0 = colMin[y];
+            if (colMax[y] > x1) x1 = colMax[y];
+        }
+        var r = y0 < 0 ? new Rendered(m, false, false, 0, 0, 0, 0) : new Rendered(m, false, false, x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+        if (key is not null)
+        {
+            lock (MaskCacheLock)
+            {
+                MaskCache.RemoveAll(c => c.Key == key);
+                MaskCache.Insert(0, (key, m, r.X, r.Y, r.W, r.H));
+                long sum = 0;
+                for (int i = 0; i < MaskCache.Count; i++)
+                {
+                    sum += MaskCache[i].M.Length;
+                    if (i > 0 && (i >= MaskCacheEntries || sum > MaskCacheBudget))
+                    {
+                        MaskCache.RemoveRange(i, MaskCache.Count - i);
+                        break;
+                    }
+                }
+            }
+        }
+        return r;
+    }
+
+    /// <summary>
+    /// dst += mask * (masked - neutral) inside the mask rectangle, in place. <paramref name="masked"/> holds the
+    /// rectangle (<paramref name="mx"/>, <paramref name="my"/>, its own size) of the photo rendered with the mask's values:
+    /// the whole photo or only the part around the mask.
+    /// </summary>
+    public static void AddInto16(Raw16Image dst, Raw16Image masked, int mx, int my, Raw16Image neutral, Rendered mask)
+    {
+        int w = dst.W;
+        if (neutral.W != w || neutral.H != dst.H || mask.Empty || mask.Failed) return;
+        int x0 = mask.Whole ? 0 : mask.X, y0 = mask.Whole ? 0 : mask.Y;
+        int x1 = mask.Whole ? w : mask.X + mask.W, y1 = mask.Whole ? dst.H : mask.Y + mask.H;
+        x0 = Math.Max(x0, mx); y0 = Math.Max(y0, my);
+        x1 = Math.Min(x1, mx + masked.W); y1 = Math.Min(y1, my + masked.H);
+        if (x1 <= x0 || y1 <= y0) return;
+        var m = mask.M;
+        Parallel.For(y0, y1, y =>
+        {
+            int row = y * w, srow = (y - my) * masked.W - mx;
+            for (int x = x0; x < x1; x++)
+            {
+                int i = row + x, j = srow + x;
+                float a = m is null ? 1f : Math.Clamp(m[i], 0f, 1f);
+                if (a <= 0f) continue;
+                dst.R[i] = Mix(dst.R[i], neutral.R[i], masked.R[j], a);
+                dst.G[i] = Mix(dst.G[i], neutral.G[i], masked.G[j], a);
+                dst.B[i] = Mix(dst.B[i], neutral.B[i], masked.B[j], a);
+            }
+        });
+    }
+
+    /// <summary>8-bit counterpart of <see cref="AddInto16"/> on BGRA buffers (stride = width * 4; alpha untouched).</summary>
+    public static void AddInto8(byte[] dst, int w, int h, byte[] masked, int mx, int my, int mw, int mh, byte[] neutral, Rendered mask)
+    {
+        if (mask.Empty || mask.Failed) return;
+        int x0 = mask.Whole ? 0 : mask.X, y0 = mask.Whole ? 0 : mask.Y;
+        int x1 = mask.Whole ? w : mask.X + mask.W, y1 = mask.Whole ? h : mask.Y + mask.H;
+        x0 = Math.Max(x0, mx); y0 = Math.Max(y0, my);
+        x1 = Math.Min(x1, mx + mw); y1 = Math.Min(y1, my + mh);
+        if (x1 <= x0 || y1 <= y0) return;
+        var m = mask.M;
+        Parallel.For(y0, y1, y =>
+        {
+            for (int x = x0; x < x1; x++)
+            {
+                float a = m is null ? 1f : Math.Clamp(m[y * w + x], 0f, 1f);
+                if (a <= 0f) continue;
+                int o = (y * w + x) * 4, j = ((y - my) * mw + (x - mx)) * 4;
+                for (int c = 0; c < 3; c++)
+                    dst[o + c] = (byte)Math.Clamp((int)(dst[o + c] + (masked[j + c] - neutral[o + c]) * a + 0.5f), 0, 255);
+            }
+        });
+    }
+
     private static ushort Mix(ushort o, ushort n, ushort f, float a) => (ushort)Math.Clamp((int)(o + (f - n) * a + 0.5f), 0, 65535);
 
-    private static byte[] Bgra(BitmapSource src)
+    public static byte[] Bgra(BitmapSource src)
     {
         BitmapSource s = src;
         if (s.Format != PixelFormats.Bgra32)

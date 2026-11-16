@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -43,14 +44,22 @@ public static class AdjustmentsProcessor
 
         int stride = w * 4;
         var buffer = new byte[(long)stride * h];
-        baseSource.CopyPixels(buffer, stride, 0);
+        bool nr = extra is not null && !extra.IsDefault && NoiseReduction.Active(extra.Denoise, extra.ColorNoise);
+        if (!nr || !TryReuseDenoise8(source, extra!.Denoise, extra.ColorNoise, buffer))
+        {
+            baseSource.CopyPixels(buffer, stride, 0);
+            if (nr)
+            {
+                NoiseReduction.Apply8(buffer, w, h, extra!.Denoise, extra.ColorNoise);
+                StoreDenoise8(source, extra.Denoise, extra.ColorNoise, buffer);
+            }
+        }
 
         bool shadow = Math.Abs(shadowLift) > 0.0001;
         bool hasGamma = Math.Abs(gamma - 1.0) >= 0.0005;
 
         if (extra is not null && !extra.IsDefault)
         {
-            NoiseReduction.Apply8(buffer, w, h, extra.Denoise, extra.ColorNoise);
             PhotoOps.ApplyColorPoints(buffer, extra);
             if (shadow || Math.Abs(extra.Highlights) > 0.0005) PhotoOps.ApplyShadowsHighlights(buffer, w, h, extra.Highlights, shadow ? shadowLift : 0.0);
             if (Math.Abs(extra.Clarity) > 0.0005) PhotoOps.ApplyClarity(buffer, w, h, extra.Clarity);
@@ -82,6 +91,99 @@ public static class AdjustmentsProcessor
         result.WritePixels(new Int32Rect(0, 0, w, h), buffer, stride, 0);
         result.Freeze();
         return result;
+    }
+
+    private static readonly object Nr8Lock = new();
+    private static readonly List<(BitmapSource Src, double Luma, double Color, byte[] Out)> Nr8 = new();
+    private const int Nr8Entries = 3; // whole photo plus masks with their own strength
+    private const long Nr8MaxPixels = 30_000_000;
+
+    /// <summary>Diagnostics for tests: 8-bit denoise results reused from the cache.</summary>
+    public static int Denoise8Reuse { get; private set; }
+
+    /// <summary>
+    /// The 8-bit noise reduction is the first step and depends only on the source bitmap and its two strengths, so
+    /// its result is kept (last few) and later slider moves (tone, colour, detail) do not denoise again.
+    /// </summary>
+    private static bool TryReuseDenoise8(BitmapSource src, double luma, double color, byte[] dst)
+    {
+        lock (Nr8Lock)
+        {
+            for (int i = 0; i < Nr8.Count; i++)
+            {
+                var c = Nr8[i];
+                if (!ReferenceEquals(c.Src, src) || c.Luma != luma || c.Color != color || c.Out.Length != dst.Length) continue;
+                Buffer.BlockCopy(c.Out, 0, dst, 0, dst.Length);
+                if (i > 0) { Nr8.RemoveAt(i); Nr8.Insert(0, c); }
+                Denoise8Reuse++;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void StoreDenoise8(BitmapSource src, double luma, double color, byte[] buffer)
+    {
+        if (!src.IsFrozen || buffer.Length / 4 > Nr8MaxPixels) return;
+        var copy = (byte[])buffer.Clone();
+        lock (Nr8Lock)
+        {
+            Nr8.RemoveAll(c => !ReferenceEquals(c.Src, src)); // another photo or preview size: drop the old results
+            Nr8.Insert(0, (src, luma, color, copy));
+            while (Nr8.Count > Nr8Entries) Nr8.RemoveAt(Nr8.Count - 1);
+        }
+    }
+
+    /// <summary>
+    /// Area-averaged BGRA copy whose longer side is <paramref name="targetLong"/> (the bitmap itself when that is not
+    /// smaller). The live preview of 8-bit photos only needs as many pixels as the screen shows.
+    /// </summary>
+    public static BitmapSource Downscale(BitmapSource source, int targetLong)
+    {
+        int sw = source.PixelWidth, sh = source.PixelHeight;
+        int srcLong = Math.Max(sw, sh);
+        if (targetLong <= 0 || targetLong >= srcLong) return source;
+        var src = ToBgraBuffer(source, out int stride);
+        double f = srcLong / (double)targetLong;
+        int dw = Math.Max(1, (int)Math.Round(sw / f));
+        int dh = Math.Max(1, (int)Math.Round(sh / f));
+        var dst = new byte[dw * dh * 4];
+        Parallel.For(0, dh, y =>
+        {
+            int y0 = (int)((long)y * sh / dh);
+            int y1 = Math.Max(y0 + 1, (int)((long)(y + 1) * sh / dh));
+            for (int x = 0; x < dw; x++)
+            {
+                int x0 = (int)((long)x * sw / dw);
+                int x1 = Math.Max(x0 + 1, (int)((long)(x + 1) * sw / dw));
+                int ab = 0, ag = 0, ar = 0, aa = 0;
+                for (int yy = y0; yy < y1; yy++)
+                {
+                    int p = yy * stride + x0 * 4;
+                    for (int xx = x0; xx < x1; xx++, p += 4)
+                    {
+                        ab += src[p];
+                        ag += src[p + 1];
+                        ar += src[p + 2];
+                        aa += src[p + 3];
+                    }
+                }
+                int n = (y1 - y0) * (x1 - x0), o = (y * dw + x) * 4;
+                dst[o] = (byte)((ab + n / 2) / n);
+                dst[o + 1] = (byte)((ag + n / 2) / n);
+                dst[o + 2] = (byte)((ar + n / 2) / n);
+                dst[o + 3] = (byte)((aa + n / 2) / n);
+            }
+        });
+        var bmp = BitmapSource.Create(dw, dh, 96, 96, PixelFormats.Bgra32, null, dst, dw * 4);
+        bmp.Freeze();
+        return bmp;
+    }
+
+    /// <summary>Drops the kept denoise results (photo closed).</summary>
+    public static void ClearDenoiseCache()
+    {
+        lock (Nr8Lock) Nr8.Clear();
     }
 
     public static byte[]? ComputeAutoStretch(BitmapSource source)
@@ -193,23 +295,26 @@ public static class AdjustmentsProcessor
         return ComputeFromBuffer(buffer, w);
     }
 
-    private static unsafe HistogramData ComputeFromBuffer(byte[] buffer, int w)
+    private static HistogramData ComputeFromBuffer(byte[] buffer, int w)
     {
         var lum = new int[256];
         var r = new int[256];
         var g = new int[256];
         var b = new int[256];
-        fixed (byte* p = buffer)
+        var gate = new object();
+        PhotoOps.ForPixels(buffer.Length / 4, (s0, e0) =>
         {
-            byte* end = p + buffer.Length;
-            for (byte* q = p; q < end; q += 4)
+            int[] ll = new int[256], lr = new int[256], lg = new int[256], lb = new int[256];
+            for (int q = s0 * 4, end = e0 * 4; q < end; q += 4)
             {
-                b[q[0]]++;
-                g[q[1]]++;
-                r[q[2]]++;
-                lum[(int)((0.2126 * q[2] + 0.7152 * q[1] + 0.0722 * q[0]) + 0.5)]++;
+                lb[buffer[q]]++;
+                lg[buffer[q + 1]]++;
+                lr[buffer[q + 2]]++;
+                ll[(int)((0.2126 * buffer[q + 2] + 0.7152 * buffer[q + 1] + 0.0722 * buffer[q]) + 0.5)]++;
             }
-        }
+            lock (gate)
+                for (int i = 0; i < 256; i++) { lum[i] += ll[i]; r[i] += lr[i]; g[i] += lg[i]; b[i] += lb[i]; }
+        });
         return new HistogramData(lum, r, g, b);
     }
 
@@ -228,21 +333,20 @@ public static class AdjustmentsProcessor
             lut[i] = (byte)Math.Clamp(Math.Round(v * 255.0f), 0, 255);
         }
 
-        fixed (byte* p = buffer)
+        PhotoOps.ForPixels(buffer.Length / 4, (s0, e0) =>
         {
-            byte* end = p + buffer.Length;
-            for (byte* q = p; q < end; q += 4)
+            for (int q = s0 * 4, end = e0 * 4; q < end; q += 4)
             {
-                float g = wr * q[2] + wg * q[1] + wb * q[0];
+                float g = wr * buffer[q + 2] + wg * buffer[q + 1] + wb * buffer[q];
                 int gi = (int)(g + 0.5f);
                 if (gi < 0) gi = 0;
                 else if (gi > 255) gi = 255;
                 byte o = lut[gi];
-                q[0] = o;
-                q[1] = o;
-                q[2] = o;
+                buffer[q] = o;
+                buffer[q + 1] = o;
+                buffer[q + 2] = o;
             }
-        }
+        });
     }
 
     private static unsafe void ApplyGrain(byte[] buffer, int w, int seed)
@@ -250,11 +354,9 @@ public static class AdjustmentsProcessor
         int pixels = buffer.Length / 4;
         if (w <= 0 || pixels == 0) return;
 
-        fixed (byte* p = buffer)
+        PhotoOps.ForPixels(pixels, (s0, e0) =>
         {
-            byte* end = p + buffer.Length;
-            byte* q = p;
-            for (int i = 0; i < pixels; i++, q += 4)
+            for (int i = s0, q = s0 * 4; i < e0; i++, q += 4)
             {
                 uint n = (uint)i * 1597334677u ^ (uint)seed;
                 n = (n ^ (n >> 13)) * 1274126177u;
@@ -262,18 +364,18 @@ public static class AdjustmentsProcessor
                 uint n2 = (n ^ (n >> 11)) * 2654434677u;
                 n2 ^= n2 >> 15;
                 float t = ((n & 0xFFFF) / 65535.0f) - ((n2 & 0xFFFF) / 65535.0f);
-                int gray = (q[0] + q[1] + q[2]) / 3;
+                int gray = (buffer[q] + buffer[q + 1] + buffer[q + 2]) / 3;
                 float fg = gray / 255.0f;
                 float weight = 4.0f * fg * (1.0f - fg);
                 int v = gray + (int)MathF.Round(t * 17.5f * weight);
                 if (v < 0) v = 0;
                 else if (v > 255) v = 255;
                 byte o = (byte)v;
-                q[0] = o;
-                q[1] = o;
-                q[2] = o;
+                buffer[q] = o;
+                buffer[q + 1] = o;
+                buffer[q + 2] = o;
             }
-        }
+        });
     }
 
     private static unsafe void ApplyGamma(byte[] buffer, double gamma)
@@ -285,15 +387,14 @@ public static class AdjustmentsProcessor
             lut[i] = (byte)Math.Clamp(v * 255.0 + 0.5, 0, 255);
         }
 
-        fixed (byte* p = buffer)
+        PhotoOps.ForPixels(buffer.Length / 4, (s0, e0) =>
         {
-            byte* end = p + buffer.Length;
-            for (byte* q = p; q < end; q += 4)
+            for (int q = s0 * 4, end = e0 * 4; q < end; q += 4)
             {
-                q[0] = lut[q[0]];
-                q[1] = lut[q[1]];
-                q[2] = lut[q[2]];
+                buffer[q] = lut[buffer[q]];
+                buffer[q + 1] = lut[buffer[q + 1]];
+                buffer[q + 2] = lut[buffer[q + 2]];
             }
-        }
+        });
     }
 }

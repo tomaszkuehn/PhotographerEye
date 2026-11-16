@@ -182,7 +182,7 @@
                         PreviewMouseLeftButtonDown="OnComparePress"
                         MouseLeftButtonUp="OnCompareRelease"
                         LostMouseCapture="OnCompareLostCapture"
-                        ToolTip="Hold — view original without edits (Space)" />
+                        ToolTip="Hold — view original without edits (hold Space); \ switches before / after with one press" />
                 <Button x:Name="BtnMono" Content="&#xEA61;" Style="{StaticResource FlatButton}" Click="OnMonoToggleClick"
                         ToolTip="Black &amp; white: documentary / Tri-X 400 (B — three states)" />
                 <StackPanel x:Name="PluginToolbarHost" Orientation="Horizontal" AutomationProperties.AutomationId="PluginToolbarHost" />

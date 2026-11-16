@@ -18,8 +18,9 @@ public static partial class Adjust16
             try
             {
                 int n = w * h;
-                using var a = _gpu.AllocateReadWriteBuffer<float>(n);
-                using var b = _gpu.AllocateReadWriteBuffer<float>(n);
+                // the two planes are kept (LRU by length), so repeated blur passes of a mask do not churn the driver
+                var a = Small.Rw(n, 4);
+                var b = Small.Rw(n, 5);
                 a.CopyFrom(plane.AsSpan(0, n));
                 foreach (var r in radii)
                 {

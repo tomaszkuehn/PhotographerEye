@@ -63,6 +63,12 @@ internal static partial class Program
             ShadowProbe(args[1], args.Length > 2 ? double.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture) : 1.0);
             return;
         }
+        if (args.Length > 0 && args[0] == "--speed")
+        {
+            TestRenderSpeed();
+            Console.WriteLine(_fails == 0 ? "ALL OK" : $"FAILURES: {_fails}");
+            return;
+        }
         if (args.Length > 0 && args[0] == "--adjmask")
         {
             TestAdjustMask();
@@ -84,6 +90,12 @@ internal static partial class Program
         if (args.Length > 0 && args[0] == "--gpudisplay")
         {
             TestGpuDisplay();
+            Console.WriteLine(_fails == 0 ? "ALL OK" : $"FAILURES: {_fails}");
+            return;
+        }
+        if (args.Length > 0 && args[0] == "--gpustress")
+        {
+            TestGpuStress();
             Console.WriteLine(_fails == 0 ? "ALL OK" : $"FAILURES: {_fails}");
             return;
         }
@@ -393,6 +405,7 @@ internal static partial class Program
         TestStageCache();
         TestRenderedCache();
         TestAdjustMask();
+        TestRenderSpeed();
         TestPhotoMeta();
         TestRawPreview();
         TestHeif();

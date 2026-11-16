@@ -18,6 +18,7 @@ public static partial class Adjust16
     private const int GpuDisplayMinPixels = 250_000;
 
     private static Raw16Image? _resSrc;
+    private static List<(Raw16Image Src, ReadWriteBuffer<int> R, ReadWriteBuffer<int> G, ReadWriteBuffer<int> B)> _resSets = new();
     private static ReadWriteBuffer<int>? _resR, _resG, _resB;
     private static ReadWriteBuffer<int>? _outBuf;
     private static ReadWriteBuffer<int>? _histBuf;
@@ -52,8 +53,10 @@ public static partial class Adjust16
         {
             try
             {
-                return RunGpuDisplay(linear, w, h, (int)n, ev, temperature, tint, shadowLift, gamma, manual, out histogram,
+                var bmp = RunGpuDisplay(linear, w, h, (int)n, ev, temperature, tint, shadowLift, gamma, manual, out histogram,
                     mono, grainSeed, extra, ct, cameraTone, dither);
+                AckGpu();
+                return bmp;
             }
             catch (OperationCanceledException)
             {
@@ -62,8 +65,8 @@ public static partial class Adjust16
             catch (Exception ex)
             {
                 Debug.Log($"GPU DISPLAY failed: {ex.GetType().Name} {ex.Message}; fallback CPU");
-                ReleaseDisplayBuffers();
                 histogram = null;
+                GpuFault("display", ex);
                 return null;
             }
         }
@@ -76,7 +79,7 @@ public static partial class Adjust16
         var d = _gpu!;
         EnsureBufs(d, n);
         var b = _bufs!;
-        EnsureResident(d, src, n);
+        EnsureResident(d, src, n, 1);
         ct.ThrowIfCancellationRequested();
 
         var (gr, gg, gb) = LinearRender.Gains(ev, temperature, tint);
@@ -153,20 +156,68 @@ public static partial class Adjust16
         _nrKey = (src, gr, gg, gb, luma, color);
     }
 
-    private static void EnsureResident(GraphicsDevice d, Raw16Image src, int n)
+    /// <summary>
+    /// Keeps <paramref name="src"/> on the GPU (three planes): nothing to do while it is the same buffer; another buffer
+    /// of the same size is uploaded into the planes already there. Two sources live side by side (LRU), so the live
+    /// preview and the 16-bit plugin path with its mask inputs stop throwing a resident source away on every switch
+    /// (each switch was a triple upload of a big image, and together with the buffer rebuilds a VRAM churn storm).
+    /// </summary>
+    private static void EnsureResident(GraphicsDevice d, Raw16Image src, int n, int slot)
     {
-        if (ReferenceEquals(_resSrc, src) && _resR is not null && _resR.Length == n) return;
-        _resR?.Dispose(); _resG?.Dispose(); _resB?.Dispose();
-        _resR = _resG = _resB = null;
-        _resSrc = null;
-        _resR = d.AllocateReadWriteBuffer<int>(n);
-        _resG = d.AllocateReadWriteBuffer<int>(n);
-        _resB = d.AllocateReadWriteBuffer<int>(n);
-        Upload(_resR, src.R, n);
-        Upload(_resG, src.G, n);
-        Upload(_resB, src.B, n);
+        for (int i = 0; i < _resSets.Count; i++)
+        {
+            var (s, r, g, b) = _resSets[i];
+            if (!ReferenceEquals(s, src) || r.Length != n) continue;
+            if (i > 0) { _resSets.RemoveAt(i); _resSets.Insert(0, (s, r, g, b)); }
+            _resSrc = src;
+            _resR = _resSets[0].R; _resG = _resSets[0].G; _resB = _resSets[0].B;
+            return;
+        }
+
+        for (int i = 0; i < _resSets.Count; i++)
+        {
+            if (_resSets[i].R.Length != n) continue;
+            if (i > 0) { var c = _resSets[i]; _resSets.RemoveAt(i); _resSets.Insert(0, c); }
+            Upload(_resSets[0].R, src.R, n);
+            Upload(_resSets[0].G, src.G, n);
+            Upload(_resSets[0].B, src.B, n);
+            _resSets[0] = (src, _resSets[0].R, _resSets[0].G, _resSets[0].B);
+            _resSrc = src;
+            _resR = _resSets[0].R; _resG = _resSets[0].G; _resB = _resSets[0].B;
+            CountUpload(slot);
+            return;
+        }
+
+        _resSets.Insert(0, (src, d.AllocateReadWriteBuffer<int>(n), d.AllocateReadWriteBuffer<int>(n), d.AllocateReadWriteBuffer<int>(n)));
+        Upload(_resSets[0].R, src.R, n);
+        Upload(_resSets[0].G, src.G, n);
+        Upload(_resSets[0].B, src.B, n);
+        if (_resSets.Count > 2)
+        {
+            var (_, tr, tg, tb) = _resSets[^1];
+            tr.Dispose();
+            tg.Dispose();
+            tb.Dispose();
+            _resSets.RemoveAt(_resSets.Count - 1);
+        }
         _resSrc = src;
-        GpuDisplayUploads++;
+        _resR = _resSets[0].R; _resG = _resSets[0].G; _resB = _resSets[0].B;
+        CountUpload(slot);
+    }
+
+    private static void CountUpload(int slot)
+    {
+        if (slot < 0) GpuApplyUploads++;
+        else GpuDisplayUploads++;
+    }
+
+    /// <summary>Releases the resident source sets (GPU fault).</summary>
+    private static void ReleaseResidentSets()
+    {
+        foreach (var (_, r, g, b) in _resSets) { r.Dispose(); g.Dispose(); b.Dispose(); }
+        _resSets.Clear();
+        _resSrc = null;
+        _resR = _resG = _resB = null;
     }
 
     private static void DisposeNr()
@@ -176,17 +227,16 @@ public static partial class Adjust16
         _nrKey = null;
     }
 
-    /// <summary>Frees the resident source and caches (photo closed, or after a GPU error).</summary>
+    /// <summary>Frees the resident sources, denoise cache and the display output buffers (photo closed).</summary>
     public static void ReleaseDisplayBuffers()
     {
         lock (GpuLock)
         {
-            _resR?.Dispose(); _resG?.Dispose(); _resB?.Dispose();
-            _resR = _resG = _resB = null;
-            _resSrc = null;
+            ReleaseResidentSets();
             _outBuf?.Dispose();
             _outBuf = null;
             DisposeNr();
+            ReleaseBufSets();
         }
     }
 }
