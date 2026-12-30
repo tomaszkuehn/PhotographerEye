@@ -327,9 +327,12 @@ public partial class MainWindow
             // the tool usually has no mask yet (then a plain link is set); with an existing link the move carries the
             // mask-follow semantics: the mask left behind keeps a complete own set, the picked one dissolves or resets
             var link = _pluginReg.FindFilter(key);
-            if (link is { } lf && lf.D.SupportsMask) _pluginState.MoveToolMaskTo(lf, src);
-            if (!_pluginState.Masks.TryGetValue(key, out var cur) || cur.Kind != MaskRender.Link || cur.Ref != src)
-                _pluginState.Masks[key] = new MaskSpec { Kind = MaskRender.Link, Ref = src };
+            if (link is { } lf && lf.D.SupportsMask) _pluginState.ScopeToolTo(lf, src);
+            else
+            {
+                _pluginState.Masks.TryGetValue(key, out var was);
+                _pluginState.Masks[key] = PluginEditState.ShapeWithOwn(new MaskSpec { Kind = MaskRender.Link, Ref = src }, was);
+            }
             RefreshMaskBox(key);
             RefreshMaskPins();
             OnPluginUiChanged();

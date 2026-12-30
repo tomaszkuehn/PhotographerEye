@@ -448,7 +448,7 @@ public partial class MainWindow
             if (!st.Masks.TryGetValue(key, out var old) || old.Kind == MaskRender.Link) throw new ArgumentException($"unknown mask '{key}'");
             Release(key);
             // the shape changes; its own values and the tools that follow it stay
-            st.Masks[key] = Spec(kind, p, invert) with { Adjust = PluginEditState.CopyAdjust(old.Adjust), Plugin = old.Plugin };
+            st.Masks[key] = PluginEditState.ShapeWithOwn(Spec(kind, p, invert), old);
             MasksChanged();
         }
 

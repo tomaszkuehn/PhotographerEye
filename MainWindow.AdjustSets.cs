@@ -31,14 +31,20 @@ public partial class MainWindow
 
     private string AdjSetKey => _adjMaskKey ?? AdjustMask.Key;
 
-    /// <summary>A panel-only slider (STANDARD / DETAIL): it has a value of its own inside a mask.</summary>
-    private static bool IsMaskableCore(CoreControl c) => ReferenceEquals(c.Panel, c.Slider);
+    /// <summary>A slider of the panel (STANDARD / DETAIL): it has a value of its own inside a mask.</summary>
+    private static bool IsMaskableCore(CoreControl c) => c.Panel is not null;
+
+    /// <summary>
+    /// A panel slider that mirrors a toolbar one (Shadows): inside a mask the panel slider shows the mask's value while
+    /// the toolbar one keeps the whole-photo value.
+    /// </summary>
+    private static bool HasToolbarTwin(CoreControl c) => c.Panel is not null && !ReferenceEquals(c.Panel, c.Slider);
 
     private CoreControl CoreCtl(string key) => CoreUi().First(c => c.P.Key == key);
 
     /// <summary>Whole-photo value of a slider, whichever set the sliders show.</summary>
     private double GlobalCore(CoreControl c) =>
-        _adjGlobal is { } g && IsMaskableCore(c) ? g.GetValueOrDefault(c.P.Key, c.P.Default) : c.Slider.Value;
+        _adjGlobal is { } g && IsMaskableCore(c) && !HasToolbarTwin(c) ? g.GetValueOrDefault(c.P.Key, c.P.Default) : c.Slider.Value;
 
     private bool HasMask(string key) => _pluginState.Masks.TryGetValue(key, out var m) && !string.IsNullOrEmpty(m.Kind);
 
@@ -66,7 +72,10 @@ public partial class MainWindow
         foreach (var key in _pluginState.Masks.Keys.OrderBy(k => k == AdjustMask.Key ? 0 : 1).ThenBy(k => k, StringComparer.Ordinal))
         {
             if (!HasMask(key) || AdjustMask.For(_pluginState, key) is null || AdjustMask.Values(_pluginState, key) is not { } local) continue;
-            if (BuildExtras(c => AdjustMask.Combine(c.P, GlobalCore(c), local), force: true) is { } v) (list ??= new()).Add((key, v));
+            if (BuildExtras(c => AdjustMask.Combine(c.P, GlobalCore(c), local), force: true) is not { } v) continue;
+            var sh = CoreCtl("Shadows");
+            if (local.ContainsKey(sh.P.Key)) v.ShadowLift = AdjustMask.Combine(sh.P, GlobalCore(sh), local) / 100.0;
+            (list ??= new()).Add((key, v));
         }
         return list;
     }
@@ -90,7 +99,7 @@ public partial class MainWindow
                 _adjGlobal = null;
                 _adjMaskKey = null;
                 foreach (var c in CoreUi().Where(IsMaskableCore))
-                    c.Slider.Value = Math.Clamp(g.GetValueOrDefault(c.P.Key, c.P.Default), c.Slider.Minimum, c.Slider.Maximum);
+                    c.Panel!.Value = Math.Clamp(HasToolbarTwin(c) ? c.Slider.Value : g.GetValueOrDefault(c.P.Key, c.P.Default), c.Panel.Minimum, c.Panel.Maximum);
             }
             if (mask)
             {
@@ -100,7 +109,7 @@ public partial class MainWindow
                 _adjGlobal = g;
                 _adjMaskKey = key;
                 foreach (var c in CoreUi().Where(IsMaskableCore))
-                    c.Slider.Value = Math.Clamp(local?.GetValueOrDefault(c.P.Key, c.P.Default) ?? c.P.Default, c.Slider.Minimum, c.Slider.Maximum);
+                    c.Panel!.Value = Math.Clamp(local?.GetValueOrDefault(c.P.Key, c.P.Default) ?? c.P.Default, c.Panel.Minimum, c.Panel.Maximum);
             }
         }
         finally
@@ -122,7 +131,7 @@ public partial class MainWindow
         if (!AdjEditMask || _adjSwitching || !_pluginState.Masks.TryGetValue(AdjSetKey, out var m)) return;
         var d = new Dictionary<string, double>();
         foreach (var c in CoreUi().Where(IsMaskableCore))
-            if (Math.Abs(c.Slider.Value - c.P.Default) > 1e-9) d[c.P.Key] = c.Slider.Value;
+            if (Math.Abs(c.Panel!.Value - c.P.Default) > 1e-9) d[c.P.Key] = c.Panel.Value;
         _pluginState.Masks[AdjSetKey] = m with { Adjust = d.Count > 0 ? d : null };
     }
 

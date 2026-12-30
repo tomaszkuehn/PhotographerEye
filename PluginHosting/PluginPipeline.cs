@@ -263,29 +263,16 @@ public static class PluginPipeline
         foreach (var (mk, shape) in own)
         {
             job.Cancel.ThrowIfCancellationRequested();
-            var p = state.ParamsForMask(f, mk);
-            if (!maskCache.TryGetValue(shape, out var plane))
+            // masks are computed from the photo before this filter (a luminance mask must not follow the filter's own change)
+            if (RenderMask(shape, pre!, ctx, job, maskCache) is not { } plane) continue;
+            if (!state.OwnActive(f, mk))
             {
-                try
-                {
-                    plane = MaskRender.Render(shape, img, ctx, job.Registry);
-                }
-                catch (OperationCanceledException) when (job.Cancel.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    var owner = shape.Kind.StartsWith(MaskRender.PluginPrefix) ? job.Registry.FindMask(shape.Kind.Substring(MaskRender.PluginPrefix.Length))?.Owner : null;
-                    PluginManager.Instance.ReportFailure(owner, $"mask {shape.Kind} for {f.FullId}", ex);
-                    job.Report.Errors.Add($"{f.D.Label}: mask failed ({ex.Message})");
-                    continue;
-                }
-                if (plane is null) continue;
-                maskCache[shape] = plane;
+                // the tool is off in this mask: the photo inside it stays as it was before the filter
+                if (ran) MaskRender.Replace(img, pre!, plane);
+                continue;
             }
             var kimg = pre!.Clone();
-            if (!CheckSize(f, kimg, img, job) || !RenderFiltered(f, kimg, p, ctx, job)) continue;
+            if (!CheckSize(f, kimg, img, job) || !RenderFiltered(f, kimg, state.ParamsForMask(f, mk), ctx, job)) continue;
             MaskRender.Replace(img, kimg, plane);
             ran = true;
         }

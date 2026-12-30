@@ -166,7 +166,7 @@ public static class AdjustMask
         string? key = null;
         if (MaskRender.IsGeometric(spec.Kind) && (long)w * h <= MaskCacheMaxPixels)
         {
-            key = w + "x" + h + "|" + System.Text.Json.JsonSerializer.Serialize(spec with { Adjust = null });
+            key = w + "x" + h + "|" + System.Text.Json.JsonSerializer.Serialize(PluginEditState.ShapeOnly(spec));
             lock (MaskCacheLock)
             {
                 for (int i = 0; i < MaskCache.Count; i++)

@@ -661,9 +661,9 @@ internal static partial class Program
                 "ai: moving a mask keeps its feather and size");
             Run(ed, "create_mask", new JsonObject { ["mask"] = "mask:1", ["feather"] = 0 });
             Check(ed.MaskSet["mask:1"].P[4] == 0 && Math.Abs(G("radius_x") - 0.3) < 1e-3, "ai: feather 0 = hard edge on the ellipse");
-            r = Run(ed, "set_mask_values", new JsonObject { ["mask"] = "1", ["values"] = new JsonObject { ["exposure"] = 0.5, ["Shadows"] = 20, ["Clarity"] = 0 } });
+            r = Run(ed, "set_mask_values", new JsonObject { ["mask"] = "1", ["values"] = new JsonObject { ["exposure"] = 0.5, ["Shadows"] = 20, ["Gamma"] = 2, ["Clarity"] = 0 } });
             m = ed.MaskSet["mask:1"];
-            Check(r.Changed && m.Values!.Count == 1 && m.Values["Exposure"] == 0.5 && r.Content.Contains("Shadows") && r.StepNote!.Contains("+0.5"),
+            Check(r.Changed && m.Values!.Count == 2 && m.Values["Exposure"] == 0.5 && m.Values["Shadows"] == 20 && r.Content.Contains("Gamma") && r.StepNote!.Contains("+0.5"),
                 "ai: set_mask_values (maskable keys only, zero dropped, short key accepted)");
             r = Run(ed, "set_mask_values", new JsonObject { ["mask"] = "mask:1", ["values"] = new JsonObject() });
             Check(r.Changed && ed.MaskSet["mask:1"].Values is null, "ai: set_mask_values {} removes the values");

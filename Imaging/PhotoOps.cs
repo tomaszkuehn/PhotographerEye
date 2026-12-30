@@ -18,6 +18,8 @@ public sealed class PhotoAdjustments
     public double Dehaze;
     public double Denoise;
     public double ColorNoise;
+    /// <summary>Shadows strength of a mask pass (-1..1) when the mask has Shadows of its own; null = the strength of the whole photo.</summary>
+    public double? ShadowLift;
     /// <summary>Separate R/G/B curves from the histogram (display space), null when unused.</summary>
     public RgbCurves? Curves;
 

@@ -69,6 +69,12 @@ internal static partial class Program
             Console.WriteLine(_fails == 0 ? "ALL OK" : $"FAILURES: {_fails}");
             return;
         }
+        if (args.Length > 0 && args[0] == "--masktools")
+        {
+            TestMaskTools();
+            Console.WriteLine(_fails == 0 ? "ALL OK" : $"FAILURES: {_fails}");
+            return;
+        }
         if (args.Length > 0 && args[0] == "--adjmask")
         {
             TestAdjustMask();
@@ -410,6 +416,7 @@ internal static partial class Program
         TestStageCache();
         TestRenderedCache();
         TestAdjustMask();
+        TestMaskTools();
         TestRenderSpeed();
         TestPhotoMeta();
         TestRawPreview();

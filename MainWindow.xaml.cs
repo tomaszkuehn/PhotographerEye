@@ -1079,6 +1079,8 @@ public partial class MainWindow : Window
         try
         {
             ExpSlider.Value = Math.Clamp(exp, ExpSlider.Minimum, ExpSlider.Maximum);
+            // the toolbar slider holds the value; the panel one does not pass it on while the sync is suppressed
+            ShadowSlider.Value = Math.Clamp(sh, ShadowSlider.Minimum, ShadowSlider.Maximum);
             PanelShadowSlider.Value = Math.Clamp(sh, PanelShadowSlider.Minimum, PanelShadowSlider.Maximum);
             HighlightsSlider.Value = Math.Clamp(hl, HighlightsSlider.Minimum, HighlightsSlider.Maximum);
             WhitesSlider.Value = Math.Clamp(wh, WhitesSlider.Minimum, WhitesSlider.Maximum);
@@ -1137,6 +1139,7 @@ public partial class MainWindow : Window
         {
             if (!_pluginState.IsFilterOn(f)) continue;
             sb.Append(f.FullId).Append('=').Append(_pluginState.MaskFor(f)?.Kind ?? "-").Append(';');
+            foreach (var (key, shape) in _pluginState.OwnValueMasks(f)) sb.Append("own:").Append(key).Append('=').Append(shape.Kind).Append(';');
         }
         var am = _pluginState.Masks.TryGetValue(AdjustMask.Key, out var a) ? _pluginState.Resolve(a)?.Kind : null;
         sb.Append("adjust=").Append(am ?? "-").Append(';');
@@ -2058,6 +2061,7 @@ public partial class MainWindow : Window
             Dehaze = a.Dehaze,
             Denoise = a.Denoise,
             ColorNoise = a.ColorNoise,
+            ShadowLift = a.ShadowLift,
             Curves = a.Curves
         };
     }
@@ -2068,6 +2072,7 @@ public partial class MainWindow : Window
     private void OnToolbarShadowSynced(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (_syncingShadow || PanelShadowSlider is null) return;
+        if (AdjEditMask || _adjSwitching) return; // the panel slider shows a mask's own Shadows, the toolbar one the whole photo's
         _syncingShadow = true;
         try
         {
@@ -2181,7 +2186,7 @@ public partial class MainWindow : Window
     private void OnPanelSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (_suppressSliderSync) return;
-        if (sender is Slider s && ReferenceEquals(s, PanelShadowSlider) && !_syncingShadow)
+        if (sender is Slider s && ReferenceEquals(s, PanelShadowSlider) && !_syncingShadow && !_adjSwitching && !AdjEditMask)
         {
             _syncingShadow = true;
             try

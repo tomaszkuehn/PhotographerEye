@@ -851,10 +851,11 @@ public partial class MainWindow
             var spec = ToMaskSpec(mask);
             if (spec is null) _w._pluginState.DetachLinksTo(id);
             if (spec is null) _w._pluginState.Masks.Remove(id);
-            else _w._pluginState.Masks[id] = spec with
+            else
             {
-                Adjust = _w._pluginState.Masks.TryGetValue(id, out var was) ? PluginEditState.CopyAdjust(was.Adjust) : null // shape only
-            };
+                _w._pluginState.Masks.TryGetValue(id, out var was);
+                _w._pluginState.Masks[id] = PluginEditState.ShapeWithOwn(spec, was); // shape only
+            }
             _w.SyncMaskOverlaySpec();
             Dirty = true;
         }

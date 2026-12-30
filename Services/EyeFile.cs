@@ -73,11 +73,17 @@ public sealed record MaskSpec
     /// </summary>
     public Dictionary<string, double>? Adjust { get; init; }
     /// <summary>
-    /// Own values of plugin filters inside this mask ("pluginFullId:paramId" keys, slider units): a tool scoped to
+    /// Own values of plugin filters inside this mask ("pluginId:filterId/paramId" keys, slider units): a tool scoped to
     /// another mask keeps its values there, and inside this mask these replace them (a parameter not listed falls back
     /// to the tool's value). Set by the tool's sliders while this mask is the one active on the photo.
     /// </summary>
     public Dictionary<string, double>? Plugin { get; init; }
+    /// <summary>The text parameters of the same own sets (LUT, colours, curves, points; keys as in <see cref="Plugin"/>).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, string>? PluginText { get; init; }
+    /// <summary>Full ids of the filters whose own set applies outside this mask (the tool's link was inverted).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? PluginInvert { get; init; }
 }
 
 public static class EyeFile

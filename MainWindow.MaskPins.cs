@@ -124,14 +124,12 @@ public partial class MainWindow
         if (f is { } lf && lf.D.SupportsMask)
         {
             if (_maskEditFilter == key) EndMaskEdit();
-            _pluginState.MoveToolMaskTo(lf, src);
-            if (!_pluginState.Masks.TryGetValue(key, out var cur) || cur.Kind != MaskRender.Link || cur.Ref != src)
-                _pluginState.Masks[key] = new MaskSpec { Kind = MaskRender.Link, Ref = src, Invert = inv, Adjust = PluginEditState.CopyAdjust(old?.Adjust) };
+            _pluginState.ScopeToolTo(lf, src, inv);
         }
         else
         {
             if (_maskEditFilter == key) EndMaskEdit();
-            _pluginState.Masks[key] = new MaskSpec { Kind = MaskRender.Link, Ref = src, Invert = inv, Adjust = PluginEditState.CopyAdjust(old?.Adjust) };
+            _pluginState.Masks[key] = PluginEditState.ShapeWithOwn(new MaskSpec { Kind = MaskRender.Link, Ref = src, Invert = inv }, old);
         }
         RebuildPluginUi();
         OnPluginUiChanged();
@@ -148,8 +146,10 @@ public partial class MainWindow
         if (key == src || !_pluginState.Masks.TryGetValue(src, out var s) || _pluginState.Resolve(s) is not { } r) return;
         _pluginState.DetachLinksTo(key);
         if (_maskEditFilter is not null) EndMaskEdit();
-        var own = _pluginState.Masks.TryGetValue(key, out var was) ? PluginEditState.CopyAdjust(was.Adjust) : null;
-        var copy = PluginEditState.CloneMask(r) with { Ref = null, Adjust = own }; // the Adjustments values stay with the panel
+        _pluginState.Masks.TryGetValue(key, out var was);
+        // values this tool left in the source mask must not go on acting under the tool's own copy of it
+        if (_pluginReg.FindFilter(key) is { } cf && _pluginState.LinkToolTo(cf, src)) r = _pluginState.Resolve(_pluginState.Masks[key]) ?? r;
+        var copy = PluginEditState.ShapeWithOwn(r, was); // the shape only: values stored on a mask stay with that mask
         _pluginState.Masks[key] = copy;
         if (IsInteractiveMask(copy.Kind)) BeginMaskEdit(key);
         RebuildPluginUi();
@@ -194,10 +194,10 @@ public partial class MainWindow
         if (_maskEditFilter is not { } key) return;
         var links = _pluginState.LinksTo(key);
         if (links.Count == 0) return;
-        if (_maskEditVia is { } via && links.Contains(via) && _pluginState.Masks.TryGetValue(via, out var l) && _pluginState.Resolve(l) is { } r)
+        if (_maskEditVia is { } via && links.Contains(via) && _pluginState.Masks.TryGetValue(via, out var l) && _pluginState.Resolve(l) is not null)
         {
             // the edit was opened from the linked tool: it gets the copy, editing continues there
-            _pluginState.Masks[via] = PluginEditState.CloneMask(r) with { Ref = null, Adjust = PluginEditState.CopyAdjust(l.Adjust) };
+            _pluginState.MakeOwnCopy(via);
             OnPluginUiChanged();
             EditMaskFromPin(via);
             SetStatus($"{MaskOwnerLabel(via)} has its own copy of the mask now — changes no longer affect {MaskOwnerLabel(key)}", error: false);
@@ -272,9 +272,8 @@ public partial class MainWindow
         AutomationProperties.SetAutomationId(unlink, "PluginMaskUnlink_" + key);
         unlink.Click += (_, _) =>
         {
-            if (!_pluginState.Masks.TryGetValue(key, out var m)) return;
-            if (_pluginState.Resolve(m) is { } r) _pluginState.Masks[key] = PluginEditState.CloneMask(r) with { Ref = null, Adjust = PluginEditState.CopyAdjust(m.Adjust) };
-            else _pluginState.Masks.Remove(key);
+            if (!_pluginState.Masks.ContainsKey(key)) return;
+            _pluginState.MakeOwnCopy(key);
             RebuildPluginUi();
             OnPluginUiChanged();
             RefreshMaskPins();

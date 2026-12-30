@@ -274,8 +274,9 @@ public partial class MainWindow
 
         (Raw16Image, HistogramData?) Tone(Raw16Image input, PhotoAdjustments? x)
         {
-            var o = Adjust16.TryApplyGpu(input, s, g, manual, out var h, mono: mono, grainSeed: seed, extra: x, ct: ct, cameraTone: curve)
-                ?? Adjust16.Apply(input, s, g, manual, out h, mono: mono, grainSeed: seed, extra: x, ct: ct, cameraTone: curve);
+            double sh = x?.ShadowLift ?? s; // a mask can have Shadows of its own
+            var o = Adjust16.TryApplyGpu(input, sh, g, manual, out var h, mono: mono, grainSeed: seed, extra: x, ct: ct, cameraTone: curve)
+                ?? Adjust16.Apply(input, sh, g, manual, out h, mono: mono, grainSeed: seed, extra: x, ct: ct, cameraTone: curve);
             ct.ThrowIfCancellationRequested();
             return (o, h);
         }
@@ -302,7 +303,7 @@ public partial class MainWindow
             if (mask.Failed || mask.Empty) continue;
             var mx2 = StripExposureTemp(mx);
             bool sameLinear = Math.Abs(mx.Exposure - ev0) <= 1e-9 && Math.Abs(mx.Temperature - temp0) <= 1e-9 && Math.Abs(mx.Tint - tint0) <= 1e-9;
-            bool crop = PointwisePass(mx2, s, mono) && WorthCrop(mask, w, h);
+            bool crop = PointwisePass(mx2, mx.ShadowLift ?? s, mono) && WorthCrop(mask, w, h);
             int cx = crop ? mask.X : 0, cy = crop ? mask.Y : 0, cw = crop ? mask.W : w, chh = crop ? mask.H : h;
 
             (Raw16Image, HistogramData?) Make()
@@ -320,7 +321,7 @@ public partial class MainWindow
 
             Raw16Image masked = cache is not null
                 ? cache.Pass(raw16, curve, "M|" + linKey + "|" + F(mx.Exposure) + "," + F(mx.Temperature) + "," + F(mx.Tint) + "|"
-                    + PassKey(mx2, s, g, manual, mono, seed) + "|" + cx + "," + cy + "," + cw + "," + chh, (long)cw * chh, Make, out _)
+                    + PassKey(mx2, mx.ShadowLift ?? s, g, manual, mono, seed) + "|" + cx + "," + cy + "," + cw + "," + chh, (long)cw * chh, Make, out _)
                 : Make().Item1;
             ct.ThrowIfCancellationRequested();
             result ??= corrected.Copy();
@@ -371,7 +372,7 @@ public partial class MainWindow
             if (AdjustMask.For(job.State, key) is not { } amask) continue;
             var mask = AdjustMask.RenderMask(amask, Neutral, w, h, job, fullW, fullH);
             if (mask.Failed || mask.Empty) continue;
-            bool crop = PointwisePass(mx, s, mono) && WorthCrop(mask, w, h) && src.PixelWidth == w && src.PixelHeight == h;
+            bool crop = PointwisePass(mx, mx.ShadowLift ?? s, mono) && WorthCrop(mask, w, h) && src.PixelWidth == w && src.PixelHeight == h;
             int cx = crop ? mask.X : 0, cy = crop ? mask.Y : 0, cw = crop ? mask.W : w, chh = crop ? mask.H : h;
 
             (object, HistogramData?) Make()
@@ -383,12 +384,12 @@ public partial class MainWindow
                     cb.Freeze();
                     input = cb;
                 }
-                var o = AdjustmentsProcessor.Apply(input, s, g, manual, out _, mono: mono, grainSeed: seed, extra: mx);
+                var o = AdjustmentsProcessor.Apply(input, mx.ShadowLift ?? s, g, manual, out _, mono: mono, grainSeed: seed, extra: mx);
                 return (o is null ? "" : AdjustMask.Bgra(o), null);
             }
 
             object got = cache is not null && src.IsFrozen
-                ? cache.Pass<object>(src, null, "M8|" + PassKey(mx, s, g, manual, mono, seed) + "|" + cx + "," + cy + "," + cw + "," + chh, (long)cw * chh, Make, out _)
+                ? cache.Pass<object>(src, null, "M8|" + PassKey(mx, mx.ShadowLift ?? s, g, manual, mono, seed) + "|" + cx + "," + cy + "," + cw + "," + chh, (long)cw * chh, Make, out _)
                 : Make().Item1;
             if (got is not byte[] masked || masked.Length != cw * chh * 4) continue;
             if (job.Cancel.IsCancellationRequested) return processed;
@@ -645,7 +646,7 @@ public partial class MainWindow
         if (_lastEditedMask is not { } src || src == f.FullId
             || !_pluginState.Masks.TryGetValue(src, out var shape)
             || string.IsNullOrEmpty(shape.Kind) || shape.Kind == MaskRender.Link) return;
-        _pluginState.Masks[f.FullId] = new MaskSpec { Kind = MaskRender.Link, Ref = src };
+        if (!_pluginState.LinkToolTo(f, src)) return; // values the tool left in that mask earlier give way to the ones just set
         RefreshMaskBox(f.FullId);
         SetStatus($"{f.D.Label} works inside {MaskOwnerLabel(src)} — the mask active on the photo; its Mask row changes that (the whole photo, another mask)", error: false);
     }
@@ -2056,6 +2057,7 @@ public partial class MainWindow
         if (_newMaskBtn is { } b) b.IsEnabled = false; // a mask is on the bar: creating another one waits until Done / Esc
         // every tool scoped to another mask follows the user to the mask picked on the photo (the mask it leaves keeps its own values)
         foreach (var t in _pluginReg.Filters) _pluginState.MoveToolMaskTo(t, key);
+        spec = _pluginState.Masks[key]; // the move changed the values stored on the masks
         MaskOverlay.SetSpec(spec, IsInteractiveMask(spec.Kind));
         RefreshMaskOverlay();
         if (IsInteractiveMask(spec.Kind))
@@ -2207,7 +2209,8 @@ public partial class MainWindow
     private void OnMaskSpecChanged(MaskSpec spec, bool final)
     {
         if (_maskEditFilter is null) return;
-        if (_pluginState.Masks.TryGetValue(_maskEditFilter, out var was)) spec = spec with { Adjust = was.Adjust }; // the overlay edits the shape only
+        if (_pluginState.Masks.TryGetValue(_maskEditFilter, out var was))
+            spec = spec with { Adjust = was.Adjust, Plugin = was.Plugin, PluginText = was.PluginText, PluginInvert = was.PluginInvert }; // the overlay edits the shape only
         _pluginState.Masks[_maskEditFilter] = spec;
         OnPluginUiChanged();
         // Live feedback while the outer outline is dragged: the feather of the radial mask, 0..100.

@@ -240,7 +240,7 @@ public static class AiTools
 
     /// <summary>Basic settings that can have values of their own inside a mask (the STANDARD / DETAIL sliders).</summary>
     public static readonly string[] MaskableKeys =
-        { "Exposure", "Contrast", "Highlights", "Whites", "Blacks", "Temperature", "Tint", "Saturation", "Clarity", "Dehaze", "Sharpen", "Denoise", "ColorNoise" };
+        { "Exposure", "Contrast", "Highlights", "Shadows", "Whites", "Blacks", "Temperature", "Tint", "Saturation", "Clarity", "Dehaze", "Sharpen", "Denoise", "ColorNoise" };
 
     private static JsonObject Str(string d) => new() { ["type"] = "string", ["description"] = d };
     private static JsonObject Num(string d) => new() { ["type"] = "number", ["description"] = d };
